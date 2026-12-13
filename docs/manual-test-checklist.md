@@ -278,4 +278,11 @@ Copy a row per test run.
 
 | Date | Build | Stage / item | Pass / Fail | Notes |
 |------|-------|--------------|-------------|-------|
+| 2026-12-13 | dev (c8098e9, Linux, frenzy) | 1: signin old | Pass | test@bigjungle.net. App in Testing with test users (Publish app greyed out), so "unverified app" screen shown. First try before test users were added: "Access blocked: has not completed verification" (403 access_denied). |
+| 2026-12-13 | dev | 1: sign-in left waiting | Fail | After the 10 min timeout the only message is `waiting for sign-in: context deadline exceeded`, which is not a clear error. |
+| 2026-12-13 | dev | 1: signin new | Pass | synctest348@gmail.com |
+| 2026-12-13 | dev | 1: status | Pass | Both addresses shown, checks 1 and 2 passed. |
+| 2026-12-13 | dev | 2: spike gmail (latest message) | Pass | Imported a Google notification in 3.1 s, labels INBOX/UNREAD/CATEGORY_UPDATES. Rerun: "Already in the new account". |
+| 2026-12-13 | dev | 2: spike drive (D01) | Pass | "D01 test doc" copied server side in 4.7 s. Rerun: "Already copied". Before the doc existed: clear "no Google Docs owned by the old account; pass --file". |
+| 2026-12-13 | dev | 3: token-check day 0 | Pass | Both refresh OK. Day-8 run due after Mon 21 Dec 16:30; will fail with invalid_grant while the app is still in Testing (7-day token limit). |
 | | | | | |
