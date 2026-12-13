@@ -285,4 +285,5 @@ Copy a row per test run.
 | 2026-12-13 | dev | 2: spike gmail (latest message) | Pass | Imported a Google notification in 3.1 s, labels INBOX/UNREAD/CATEGORY_UPDATES. Rerun: "Already in the new account". |
 | 2026-12-13 | dev | 2: spike drive (D01) | Pass | "D01 test doc" copied server side in 4.7 s. Rerun: "Already copied". Before the doc existed: clear "no Google Docs owned by the old account; pass --file". |
 | 2026-12-13 | dev | 3: token-check day 0 | Pass | Both refresh OK. Day-8 run due after Mon 21 Dec 16:30; will fail with invalid_grant while the app is still in Testing (7-day token limit). |
+| 2026-12-13 | dev | 2: D01 sharing after copy | Pass | TEST-OLD's D01 no longer shared with synctest348@ (temporary share removed). |
 | | | | | |
