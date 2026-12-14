@@ -131,6 +131,14 @@ func TestSignInStateMismatch(t *testing.T) {
 	}
 }
 
+func TestSignInTimeoutMessage(t *testing.T) {
+	cfg := &oauth2.Config{ClientID: "cid", Endpoint: oauth2.Endpoint{AuthURL: "https://accounts.example/auth", TokenURL: "http://127.0.0.1:1/"}}
+	_, err := SignIn(context.Background(), cfg, SignInOptions{Timeout: 50 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "run the command again") || !strings.Contains(err.Error(), "--timeout") {
+		t.Fatalf("err = %v, want a message saying the link expired and how to retry", err)
+	}
+}
+
 type staticSource struct{ tok *oauth2.Token }
 
 func (s staticSource) Token() (*oauth2.Token, error) { return s.tok, nil }
