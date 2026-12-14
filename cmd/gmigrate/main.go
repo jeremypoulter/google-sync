@@ -149,6 +149,7 @@ func cmdSignIn(ctx context.Context, args []string, out io.Writer) error {
 	domain := fs.String("domain", "", "old account must be on this Workspace domain")
 	hint := fs.String("login-hint", "", "email address to pre-select in the browser")
 	noBrowser := fs.Bool("no-browser", false, "print the sign-in URL instead of opening a browser")
+	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for the browser sign-in to finish")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -175,7 +176,7 @@ func cmdSignIn(ctx context.Context, args []string, out io.Writer) error {
 	fmt.Fprintln(out, `family-only tool: click "Advanced", then "Go to GMigrate (unsafe)", then tick every box.`)
 	fmt.Fprintln(out)
 
-	opt := auth.SignInOptions{LoginHint: *hint, Out: out}
+	opt := auth.SignInOptions{LoginHint: *hint, Out: out, Timeout: *timeout}
 	if !*noBrowser {
 		opt.OpenBrowser = browser.Open
 	}

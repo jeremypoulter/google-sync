@@ -122,6 +122,9 @@ func SignIn(ctx context.Context, cfg *oauth2.Config, opt SignInOptions) (*oauth2
 
 	select {
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("no sign-in finished within %s, so the link above has expired; run the command again for a new link (use --timeout to wait longer): %w", opt.Timeout, ctx.Err())
+		}
 		return nil, fmt.Errorf("waiting for sign-in: %w", ctx.Err())
 	case res := <-done:
 		if res.err != nil {

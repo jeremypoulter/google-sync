@@ -38,8 +38,12 @@ type Result struct {
 	MimeType string
 	DestID   string
 	DestLink string
-	Skipped  bool // a copy tagged with this srcId already exists
+	Skipped  bool // a copy tagged with this srcId already exists and was left alone
+	Replaced bool // the source changed and the untouched old copy was replaced
 	Fallback bool // copied by download + upload instead of files.copy
+	// Warning is set when the source changed but the copy in the new account
+	// was edited too, so it was left as it is rather than overwritten.
+	Warning string
 }
 
 // Copier copies files between two Drive services.
@@ -70,13 +74,28 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 	if err != nil {
 		return nil, err
 	}
+	var replace *drive.File // old copy to trash once the new one exists
 	if existing != nil {
 		res.DestID, res.DestLink, res.Skipped = existing.Id, existing.WebViewLink, true
-		return res, nil
+		recorded := existing.AppProperties[PropSrcModified]
+		switch {
+		case recorded == "" || recorded == f.ModifiedTime:
+			return res, nil // unchanged (or from before we recorded it)
+		case existing.ModifiedTime != recorded:
+			// The source was edited, but so was the copy: do not overwrite.
+			res.Warning = fmt.Sprintf("%q was edited in the old account and also in the new account, so the new copy was left as it is. Compare them and copy by hand if needed.", f.Name)
+			return res, nil
+		}
+		// Source edited, copy untouched: make a fresh copy, then trash the old.
+		res.Skipped, res.Replaced = false, true
+		replace = existing
 	}
 
 	meta := &drive.File{
 		Name: f.Name,
+		// Copies carry the source's modified time, so "the copy is unmodified"
+		// later means its modifiedTime still equals srcModified.
+		ModifiedTime: f.ModifiedTime,
 		AppProperties: map[string]string{
 			PropSrcID:       f.Id,
 			PropSrcModified: f.ModifiedTime,
@@ -116,13 +135,18 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 		return nil, err
 	}
 	res.DestID, res.DestLink = copied.Id, copied.WebViewLink
+	if replace != nil {
+		if _, terr := c.Dst.Files.Update(replace.Id, &drive.File{Trashed: true}).Context(ctx).Do(); terr != nil {
+			res.Warning = fmt.Sprintf("copied the new version, but could not move the old copy %s to the trash: %v", replace.Id, terr)
+		}
+	}
 	return res, nil
 }
 
 // FindCopy returns the destination file tagged with srcId, or nil.
 func (c *Copier) FindCopy(ctx context.Context, srcID string) (*drive.File, error) {
 	q := fmt.Sprintf("appProperties has { key='%s' and value='%s' } and trashed = false", PropSrcID, escapeQuery(srcID))
-	list, err := c.Dst.Files.List().Q(q).Fields("files(id,name,webViewLink)").PageSize(1).Context(ctx).Do()
+	list, err := c.Dst.Files.List().Q(q).Fields("files(id,name,webViewLink,modifiedTime,appProperties)").PageSize(1).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("checking destination for existing copy: %w", err)
 	}

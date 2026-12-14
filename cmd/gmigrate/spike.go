@@ -184,6 +184,8 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 	switch {
 	case res.Skipped:
 		fmt.Fprintf(out, "Already copied (duplicate check worked): %q\n", res.Name)
+	case res.Replaced:
+		fmt.Fprintf(out, "Updated %q: the old account's file changed and the old copy was untouched, so it was copied again and the previous copy moved to the trash\n", res.Name)
 	case res.Fallback:
 		fmt.Fprintf(out, "Copied %q by download and upload (server-side copy was refused)\n", res.Name)
 	default:
@@ -191,6 +193,9 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "  type: %s\n  new account file: %s\n  link: %s\n  took %s\n",
 		res.MimeType, res.DestID, res.DestLink, time.Since(start).Round(time.Millisecond))
+	if res.Warning != "" {
+		fmt.Fprintf(out, "WARNING: %s\n", res.Warning)
+	}
 	return p.SetCheck(profile.CheckDriveCopy, true, fmt.Sprintf("%q -> %s", res.Name, res.DestID))
 }
 

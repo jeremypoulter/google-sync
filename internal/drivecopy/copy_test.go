@@ -85,6 +85,10 @@ type fakeDst struct {
 	copyMeta    drive.File
 	copyAttempt int
 	notFoundFor int // return 404 for this many copy attempts
+	// existingSrcMod / existingDstMod describe the existing copy: the source
+	// modified time recorded on it and its own modified time.
+	existingSrcMod, existingDstMod string
+	trashed                        []string
 }
 
 func (d *fakeDst) handler() http.Handler {
@@ -95,7 +99,12 @@ func (d *fakeDst) handler() http.Handler {
 			return
 		}
 		if d.existing {
-			writeJSON(w, map[string]any{"files": []map[string]string{{"id": "copy-old"}}})
+			f := map[string]any{"id": "copy-old"}
+			if d.existingSrcMod != "" {
+				f["appProperties"] = map[string]string{PropSrcModified: d.existingSrcMod}
+				f["modifiedTime"] = d.existingDstMod
+			}
+			writeJSON(w, map[string]any{"files": []any{f}})
 			return
 		}
 		writeJSON(w, map[string]any{"files": []any{}})
@@ -110,6 +119,14 @@ func (d *fakeDst) handler() http.Handler {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&d.copyMeta)
 		writeJSON(w, map[string]string{"id": "copy-new", "webViewLink": "https://docs.example/copy-new"})
+	})
+	mux.HandleFunc("PATCH /files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var f drive.File
+		_ = json.NewDecoder(r.Body).Decode(&f)
+		if f.Trashed {
+			d.trashed = append(d.trashed, r.PathValue("id"))
+		}
+		writeJSON(w, map[string]string{"id": r.PathValue("id")})
 	})
 	return mux
 }
@@ -153,6 +170,56 @@ func TestCopySkipsExisting(t *testing.T) {
 	}
 	if src.shared {
 		t.Error("shared even though a copy exists")
+	}
+}
+
+const srcMod = "2026-01-01T00:00:00Z"
+
+func TestCopyEditedSourceReplacesUntouchedCopy(t *testing.T) {
+	src, dst := &fakeSrc{}, &fakeDst{existing: true, existingSrcMod: "2025-06-01T00:00:00Z", existingDstMod: "2025-06-01T00:00:00Z"}
+	c := &Copier{Src: newService(t, src.handler()), Dst: newService(t, dst.handler()), DstEmail: "me@gmail.com"}
+	res, err := c.Copy(context.Background(), "doc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Replaced || res.Skipped || res.DestID != "copy-new" || res.Warning != "" {
+		t.Fatalf("expected replace, got %+v", res)
+	}
+	if len(dst.trashed) != 1 || dst.trashed[0] != "copy-old" {
+		t.Errorf("old copy not trashed: %v", dst.trashed)
+	}
+	if dst.copyMeta.AppProperties[PropSrcModified] != srcMod || dst.copyMeta.ModifiedTime != srcMod {
+		t.Errorf("new copy should record the source modified time: %+v", dst.copyMeta)
+	}
+	if !src.unshared {
+		t.Error("temporary share was not removed")
+	}
+}
+
+func TestCopyEditedSourceAndEditedCopyWarns(t *testing.T) {
+	src, dst := &fakeSrc{}, &fakeDst{existing: true, existingSrcMod: "2025-06-01T00:00:00Z", existingDstMod: "2025-12-01T00:00:00Z"}
+	c := &Copier{Src: newService(t, src.handler()), Dst: newService(t, dst.handler()), DstEmail: "me@gmail.com"}
+	res, err := c.Copy(context.Background(), "doc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Skipped || res.Replaced || res.Warning == "" || res.DestID != "copy-old" {
+		t.Fatalf("expected skip with warning, got %+v", res)
+	}
+	if src.shared || len(dst.trashed) != 0 || dst.copyAttempt != 0 {
+		t.Errorf("nothing may be shared, copied or trashed: src=%+v dst=%+v", src, dst)
+	}
+}
+
+func TestCopyUnchangedSourceSkipsEvenIfCopyEdited(t *testing.T) {
+	src, dst := &fakeSrc{}, &fakeDst{existing: true, existingSrcMod: srcMod, existingDstMod: "2025-12-01T00:00:00Z"}
+	c := &Copier{Src: newService(t, src.handler()), Dst: newService(t, dst.handler()), DstEmail: "me@gmail.com"}
+	res, err := c.Copy(context.Background(), "doc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Skipped || res.Warning != "" || src.shared {
+		t.Fatalf("expected quiet skip, got %+v", res)
 	}
 }
 
