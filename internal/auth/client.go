@@ -11,6 +11,7 @@ import (
 
 	"github.com/jeremypoulter/google-sync/internal/config"
 	"github.com/jeremypoulter/google-sync/internal/profile"
+	"github.com/jeremypoulter/google-sync/internal/retry"
 	"github.com/jeremypoulter/google-sync/internal/tokenstore"
 )
 
@@ -28,13 +29,16 @@ func TokenSource(ctx context.Context, p *profile.Profile, r config.Role, cfg *oa
 	}, nil
 }
 
-// Client is TokenSource wrapped in an *http.Client.
+// Client is TokenSource wrapped in an *http.Client that also waits and
+// retries when Google rate-limits a request or has a passing server error.
 func Client(ctx context.Context, p *profile.Profile, r config.Role, cfg *oauth2.Config) (*http.Client, error) {
 	ts, err := TokenSource(ctx, p, r, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return oauth2.NewClient(ctx, ts), nil
+	hc := oauth2.NewClient(ctx, ts)
+	hc.Transport = &retry.Transport{Base: hc.Transport}
+	return hc, nil
 }
 
 type savingSource struct {
