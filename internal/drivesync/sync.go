@@ -131,6 +131,10 @@ var ErrDailyQuota = errors.New("a daily Google Drive limit for this account was 
 // DefaultMaxAttempts is how many runs try a failing file by default.
 const DefaultMaxAttempts = 5
 
+// ErrStorageFull is returned when the new account ran out of storage. The
+// run stopped cleanly; free up space or add storage, then run it again.
+var ErrStorageFull = errors.New("the new account is out of storage space; free some up or add Google One storage, then run the sync again")
+
 // listFields are the file fields every listing needs.
 const listFields = "id,name,mimeType,parents,modifiedTime,md5Checksum,size,trashed"
 
@@ -167,7 +171,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 		next, err = s.full(ctx, w)
 	}
 	switch {
-	case errors.Is(err, ErrDailyQuota), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, ErrDailyQuota), errors.Is(err, ErrStorageFull), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		outcome = state.OutcomeInterrupted
 		return sum, err
 	case err != nil:
@@ -270,8 +274,10 @@ feed:
 	wg.Wait()
 	cause := context.Cause(ctx)
 	switch werr := workerErr.get(); {
-	case errors.Is(cause, ErrDailyQuota), errors.Is(werr, ErrDailyQuota):
-		return ErrDailyQuota
+	case isStop(cause):
+		return cause
+	case isStop(werr):
+		return werr
 	case werr != nil:
 		return werr
 	}
@@ -279,8 +285,8 @@ feed:
 }
 
 func (w *worker) quotaOr(err error) error {
-	if retry.IsDailyQuota(err) {
-		return ErrDailyQuota
+	if stop := stopErr(err); stop != nil {
+		return stop
 	}
 	return err
 }
@@ -297,8 +303,8 @@ func (s *Syncer) listOwned(ctx context.Context, w *worker) ([]*drive.File, error
 			return nil
 		})
 	if err != nil {
-		if retry.IsDailyQuota(err) {
-			return nil, ErrDailyQuota
+		if stop := stopErr(err); stop != nil {
+			return nil, stop
 		}
 		return nil, fmt.Errorf("listing old Drive: %w", err)
 	}
@@ -568,8 +574,8 @@ func (w *worker) fail(ctx context.Context, f *drive.File, err error) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	if retry.IsDailyQuota(err) {
-		return ErrDailyQuota
+	if stop := stopErr(err); stop != nil {
+		return stop
 	}
 	if _, ferr := w.s.DB.Fail(ctx, state.Drive, f.Id, err); ferr != nil {
 		return ferr
@@ -600,4 +606,21 @@ func (e *firstErr) get() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.err
+}
+
+// isStop reports whether err is one of the errors that stop the whole run.
+func isStop(err error) bool {
+	return errors.Is(err, ErrDailyQuota) || errors.Is(err, ErrStorageFull)
+}
+
+// stopErr turns errors that should stop the whole run into this package's
+// clear versions, or returns nil.
+func stopErr(err error) error {
+	switch {
+	case retry.IsStorageFull(err):
+		return ErrStorageFull
+	case retry.IsDailyQuota(err):
+		return ErrDailyQuota
+	}
+	return nil
 }

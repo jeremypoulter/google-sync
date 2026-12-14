@@ -206,7 +206,7 @@ func (e *folderError) Unwrap() error { return e.err }
 // folderAPIErr wraps a Drive error from a folder step, leaving the daily
 // limit to stop the run.
 func (w *worker) folderAPIErr(err error) error {
-	if err = w.quotaOr(err); errors.Is(err, ErrDailyQuota) {
+	if err = w.quotaOr(err); isStop(err) {
 		return err
 	}
 	return &folderError{err}
@@ -240,7 +240,7 @@ func (w *worker) settleFolder(ctx context.Context, f *drive.File, r *resolver, e
 // this run and returns errFolderMissing (with the cause), so the items in it
 // are blocked without using up their own attempts.
 func (w *worker) parentUnreadable(r *resolver, p string, err error) error {
-	if err = w.quotaOr(err); errors.Is(err, ErrDailyQuota) {
+	if err = w.quotaOr(err); isStop(err) {
 		return err
 	}
 	r.markFailed(p)
@@ -393,7 +393,7 @@ func (w *worker) ensureFolderLocked(ctx context.Context, f *drive.File, r *resol
 		}
 		cur = created
 	} else if moved, err := w.place(ctx, nil, cur, f.Name, parent, "", ""); err != nil {
-		if errors.Is(err, ErrDailyQuota) {
+		if isStop(err) {
 			return "", err
 		}
 		return "", &folderError{err}
@@ -620,7 +620,7 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 		// its attempts, once its folder exists.
 		return w.blocked(ctx, f, err.Error())
 	}
-	if errors.Is(err, ErrDailyQuota) {
+	if isStop(err) {
 		return err
 	}
 	if err != nil {

@@ -69,6 +69,12 @@ var dailyReasons = map[string]bool{
 	"storageQuotaExceeded":    true,
 }
 
+// storageReasons mean the account is out of storage space.
+var storageReasons = map[string]bool{
+	"storageQuotaExceeded": true,
+	"quotaExceeded":        false,
+}
+
 func (t *Transport) base() http.RoundTripper {
 	if t.Base != nil {
 		return t.Base
@@ -243,6 +249,22 @@ func (t *Transport) sleep(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// IsStorageFull reports whether err says the account has run out of
+// storage space. IsDailyQuota is also true for these, since waiting does
+// not help, but the advice differs: free up space or buy more.
+func IsStorageFull(err error) bool {
+	var gerr *googleapi.Error
+	if !errors.As(err, &gerr) {
+		return false
+	}
+	for _, e := range gerr.Errors {
+		if storageReasons[e.Reason] {
+			return true
+		}
+	}
+	return false
 }
 
 // IsDailyQuota reports whether err is a Google API error for a daily quota

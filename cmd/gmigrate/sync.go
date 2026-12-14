@@ -12,12 +12,15 @@ import (
 
 	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/gmail/v1"
+	"google.golang.org/api/option"
 
 	"github.com/jeremypoulter/google-sync/internal/config"
 	"github.com/jeremypoulter/google-sync/internal/drivecopy"
 	"github.com/jeremypoulter/google-sync/internal/drivesync"
 	"github.com/jeremypoulter/google-sync/internal/gmailsync"
+	"github.com/jeremypoulter/google-sync/internal/preflight"
 	"github.com/jeremypoulter/google-sync/internal/profile"
+	"github.com/jeremypoulter/google-sync/internal/report"
 	"github.com/jeremypoulter/google-sync/internal/state"
 )
 
@@ -30,6 +33,7 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 	prefix := fs.String("label-prefix", "", `prefix for user labels in the new account, e.g. "Old/" (first run only; kept afterwards)`)
 	spamTrash := fs.Bool("include-spam-trash", false, "also copy Spam and Trash")
 	workers := fs.Int("workers", 4, "messages copied at once")
+	skipSpace := fs.Bool("skip-space-check", false, "start the first sync even if it looks too big for the new account")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -86,6 +90,9 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
+	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Gmail, *skipSpace); err != nil {
+		return err
+	}
 
 	fmt.Fprintf(out, "Syncing Gmail: %s -> %s\n", accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew))
 	start := time.Now()
@@ -115,6 +122,9 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		},
 	}
 	sum, err := sy.Run(ctx)
+	if sum != nil {
+		saveReport(p, db, sum.RunID, out)
+	}
 	if sum != nil {
 		if sum.HistoryExpired {
 			fmt.Fprintln(out, "Gmail no longer has the change history since the last run, so every message was checked.")
@@ -205,6 +215,7 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	fs := newFlags("sync drive", &c)
 	folder := fs.String("folder", "", "folder ID in the new account to put the old My Drive in (default: My Drive)")
 	workers := fs.Int("workers", 4, "files copied at once")
+	skipSpace := fs.Bool("skip-space-check", false, "start the first sync even if it looks too big for the new account")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -250,6 +261,9 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	if err := removeLeftoverShares(ctx, p, db, &drivecopy.Copier{Src: src, Dst: dst, DstEmail: newEmail, Shares: noteRemoved{db}}, out); err != nil {
 		return err
 	}
+	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Drive, *skipSpace); err != nil {
+		return err
+	}
 
 	fmt.Fprintf(out, "Syncing Drive: %s -> %s\n", srcAcct.Email, dstAcct.Email)
 	start := time.Now()
@@ -275,6 +289,7 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	}
 	sum, err := sy.Run(ctx)
 	if sum != nil {
+		saveReport(p, db, sum.RunID, out)
 		what := "files and folders"
 		if sum.Incremental {
 			what = "changed files and folders since the last sync"
@@ -319,4 +334,102 @@ func (n noteRemoved) ShareGranted(context.Context, string, string) error { retur
 
 func (n noteRemoved) ShareRemoved(ctx context.Context, fileID string) error {
 	return n.db.ShareRemoved(ctx, fileID)
+}
+
+// firstRunSpaceCheck refuses a service's first sync if the old account's
+// data clearly will not fit in the new account. Later runs copy only
+// changes, and running out of space stops them cleanly anyway.
+func firstRunSpaceCheck(ctx context.Context, srcOpt, dstOpt option.ClientOption, db *state.DB, service string, skip bool) error {
+	if skip {
+		return nil
+	}
+	if _, err := db.Cursor(ctx, service); err == nil {
+		return nil
+	}
+	src, err := drive.NewService(ctx, srcOpt)
+	if err != nil {
+		return err
+	}
+	dst, err := drive.NewService(ctx, dstOpt)
+	if err != nil {
+		return err
+	}
+	sp, err := preflight.Measure(ctx, src, dst)
+	if err != nil {
+		return err
+	}
+	gm, dr := service == state.Gmail, service == state.Drive
+	if sp.Fits(gm, dr) {
+		return nil
+	}
+	return fmt.Errorf("the old account's %s uses about %s, but the new account has only %s free. "+
+		"Free up space or add Google One storage first, or add --skip-space-check to copy as much as fits",
+		service, preflight.Bytes(sp.Need(gm, dr)), preflight.Bytes(sp.Free()))
+}
+
+// saveReport writes the run's CSV report into the profile and says where.
+func saveReport(p *profile.Profile, db *state.DB, runID int64, out io.Writer) {
+	ctx := context.Background()
+	run, err := db.GetRun(ctx, runID)
+	if err != nil {
+		fmt.Fprintf(out, "Could not read the run report: %v\n", err)
+		return
+	}
+	events, err := db.Events(ctx, runID)
+	if err != nil || len(events) == 0 {
+		return
+	}
+	path, err := report.Save(p.Dir, run, events)
+	if err != nil {
+		fmt.Fprintf(out, "Could not save the run report: %v\n", err)
+		return
+	}
+	fmt.Fprintf(out, "Report: %s\n", path)
+}
+
+func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
+	var c common
+	fs := newFlags("check", &c)
+	if _, err := parseInterspersed(fs, args); err != nil {
+		return err
+	}
+	p, err := c.open()
+	if err != nil {
+		return err
+	}
+	srcOpt, dstOpt, err := clients(ctx, &c, p)
+	if err != nil {
+		return err
+	}
+	src, err := drive.NewService(ctx, srcOpt)
+	if err != nil {
+		return err
+	}
+	dst, err := drive.NewService(ctx, dstOpt)
+	if err != nil {
+		return err
+	}
+	sp, err := preflight.Measure(ctx, src, dst)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Old account (%s):\n", accountEmail(p, config.RoleOld))
+	fmt.Fprintf(out, "  Drive:           %s\n", preflight.Bytes(sp.OldDrive))
+	fmt.Fprintf(out, "  Gmail (+Photos): %s\n", preflight.Bytes(sp.OldOther))
+	fmt.Fprintf(out, "New account (%s):\n", accountEmail(p, config.RoleNew))
+	if sp.NewUnlimited {
+		fmt.Fprintf(out, "  %s used, no storage limit reported\n", preflight.Bytes(sp.NewUsage))
+	} else {
+		fmt.Fprintf(out, "  %s used of %s, %s free\n", preflight.Bytes(sp.NewUsage), preflight.Bytes(sp.NewLimit), preflight.Bytes(sp.Free()))
+	}
+	switch {
+	case sp.Fits(true, true):
+		fmt.Fprintln(out, "Everything should fit.")
+	case sp.Fits(true, false) || sp.Fits(false, true):
+		fmt.Fprintln(out, "Gmail and Drive together will NOT fit; one of them alone would. Free up space or add Google One storage.")
+	default:
+		fmt.Fprintln(out, "This will NOT fit. Free up space in the old account or add Google One storage to the new one.")
+	}
+	fmt.Fprintln(out, "Google Docs, Sheets and Slides do not use storage. Photos are counted here but not copied until M3.")
+	return nil
 }
