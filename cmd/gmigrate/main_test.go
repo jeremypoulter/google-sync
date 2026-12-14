@@ -16,6 +16,11 @@ func TestHelpAndUsageErrors(t *testing.T) {
 	if code := run(context.Background(), []string{"bogus"}, &out, &errOut); code != 2 {
 		t.Fatalf("unknown command: code %d", code)
 	}
+	for _, args := range [][]string{{"sync"}, {"sync", "photos"}} {
+		if code := run(context.Background(), args, &out, &errOut); code != 2 {
+			t.Fatalf("%v: code %d", args, code)
+		}
+	}
 	if code := run(context.Background(), []string{"signin", "sideways", "--data-dir", t.TempDir()}, &out, &errOut); code != 2 {
 		t.Fatalf("bad role: code %d, stderr %q", code, errOut.String())
 	}

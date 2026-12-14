@@ -32,6 +32,8 @@ type Result struct {
 	DestID    string
 	Skipped   bool // already present in the destination
 	Labels    []string
+	// SourceLabels are the message's label IDs in the old account.
+	SourceLabels []string
 }
 
 // Copier copies messages between two Gmail services. It caches label
@@ -64,7 +66,7 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decoding source message %s: %w", srcID, err)
 	}
-	res := &Result{SourceID: srcID, MessageID: MessageIDHeader(raw)}
+	res := &Result{SourceID: srcID, MessageID: MessageIDHeader(raw), SourceLabels: msg.LabelIds}
 
 	if res.MessageID != "" {
 		existing, err := c.findByMessageID(ctx, res.MessageID)
