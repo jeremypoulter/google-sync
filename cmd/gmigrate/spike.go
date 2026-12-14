@@ -182,6 +182,8 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 		return fail(p, profile.CheckDriveCopy, err)
 	}
 	switch {
+	case res.Skipped && res.Warning != "":
+		fmt.Fprintf(out, "Not copied again: %q\n", res.Name)
 	case res.Skipped:
 		fmt.Fprintf(out, "Already copied (duplicate check worked): %q\n", res.Name)
 	case res.Replaced:
