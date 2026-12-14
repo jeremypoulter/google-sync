@@ -1,0 +1,542 @@
+package drivesync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"google.golang.org/api/drive/v3"
+	"google.golang.org/api/googleapi"
+
+	"github.com/jeremypoulter/google-sync/internal/drivecopy"
+	"github.com/jeremypoulter/google-sync/internal/state"
+)
+
+// changeFields are the file fields an incremental run needs.
+const changeFields = listFields + ",ownedByMe"
+
+// dstFields are the fields read from a copy to decide what to update.
+const dstFields = "id,name,parents,modifiedTime,md5Checksum,trashed,appProperties"
+
+// incremental applies the old Drive's changes since the cursor:
+//   - new files and folders are copied;
+//   - a file whose content changed is copied again if its copy is
+//     untouched, or left alone with a conflict if both were edited;
+//   - renames and moves are mirrored;
+//   - deletions and trashing are reported, never mirrored;
+//   - copies deleted in the new account are left deleted and reported.
+//
+// Earlier failures are retried as if they had changed.
+func (s *Syncer) incremental(ctx context.Context, w *worker, cursor string) (string, error) {
+	changed, next, err := s.readChanges(ctx, w, cursor)
+	if err != nil {
+		return "", err
+	}
+	// Retry earlier failures that did not change.
+	failed, err := s.DB.Failed(ctx, state.Drive, w.maxAttempts)
+	if err != nil {
+		return "", err
+	}
+	for _, it := range failed {
+		if _, ok := changed[it.SrcID]; ok {
+			continue
+		}
+		f, err := s.Src.Files.Get(it.SrcID).Fields(changeFields).Context(ctx).Do()
+		if isNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return "", w.quotaOr(fmt.Errorf("reading old Drive: %w", err))
+		}
+		changed[f.Id] = &drive.Change{FileId: f.Id, File: f}
+	}
+
+	r, err := s.newResolver(ctx, changed)
+	if err != nil {
+		return "", err
+	}
+	var folders, files []*drive.File
+	for _, c := range changed {
+		f := c.File
+		switch {
+		case c.Removed || f == nil || f.Trashed:
+			if err := w.goneAtSource(ctx, c.FileId, f); err != nil {
+				return "", err
+			}
+		case !f.OwnedByMe:
+			// Shared with the old account, not owned: not copied in M1.
+		case f.MimeType == FolderMime:
+			folders = append(folders, f)
+		default:
+			files = append(files, f)
+		}
+	}
+	// Folders one at a time (parents are created as needed), then files.
+	slices.SortFunc(folders, func(a, b *drive.File) int { return compareStr(a.Id, b.Id) })
+	for _, f := range folders {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if r.isFailed(f.Id) {
+			continue // already recorded while making a subfolder
+		}
+		_, err := w.ensureFolder(ctx, f, r)
+		if err = w.settleFolder(ctx, f, r, err); err != nil && !errors.Is(err, errFolderMissing) {
+			return "", err
+		}
+	}
+	slices.SortFunc(files, func(a, b *drive.File) int { return compareStr(a.Id, b.Id) })
+	err = w.parallel(ctx, files, func(ctx context.Context, f *drive.File) error {
+		return w.changedFile(ctx, f, r)
+	})
+	return next, err
+}
+
+func compareStr(a, b string) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+// readChanges reads every change since the cursor, keeping the last change
+// per file. It returns the token for the next run.
+func (s *Syncer) readChanges(ctx context.Context, w *worker, cursor string) (map[string]*drive.Change, string, error) {
+	out := map[string]*drive.Change{}
+	page := cursor
+	for {
+		resp, err := s.Src.Changes.List(page).PageSize(1000).IncludeRemoved(true).Spaces("drive").
+			RestrictToMyDrive(true).
+			Fields("nextPageToken,newStartPageToken,changes(fileId,removed,file(" + changeFields + "))").
+			Context(ctx).Do()
+		if err != nil {
+			return nil, "", w.quotaOr(fmt.Errorf("reading old Drive changes: %w", err))
+		}
+		for _, c := range resp.Changes {
+			if c.FileId != "" {
+				out[c.FileId] = c
+			}
+		}
+		w.listed.Store(int64(len(out)))
+		w.report(resp.NextPageToken != "", false)
+		if resp.NextPageToken == "" {
+			return out, resp.NewStartPageToken, nil
+		}
+		page = resp.NextPageToken
+	}
+}
+
+// resolver maps source folders to their copies during an incremental run.
+type resolver struct {
+	srcRoot string
+	top     string // destination folder standing for the old My Drive
+	changed map[string]*drive.Change
+	mu      sync.Mutex
+	dst     map[string]string
+	failed  map[string]bool // folders that could not be made this run
+}
+
+func (s *Syncer) newResolver(ctx context.Context, changed map[string]*drive.Change) (*resolver, error) {
+	root, err := s.Src.Files.Get("root").Fields("id").Context(ctx).Do()
+	if err != nil {
+		return nil, fmt.Errorf("reading old Drive: %w", err)
+	}
+	top := s.Opt.DstFolder
+	if top == "" {
+		d, err := s.Dst.Files.Get("root").Fields("id").Context(ctx).Do()
+		if err != nil {
+			return nil, fmt.Errorf("reading new Drive: %w", err)
+		}
+		top = d.Id
+	}
+	return &resolver{srcRoot: root.Id, top: top, changed: changed, dst: map[string]string{}, failed: map[string]bool{}}, nil
+}
+
+func (r *resolver) cached(src string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.dst[src]
+	return d, ok
+}
+
+// markFailed notes a folder that could not be made; it reports whether it
+// was new.
+func (r *resolver) markFailed(src string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failed[src] {
+		return false
+	}
+	r.failed[src] = true
+	return true
+}
+
+func (r *resolver) isFailed(src string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failed[src]
+}
+
+// errFolderMissing means an item's folder could not be made this run. The
+// item is tried again next run without using up its attempts.
+var errFolderMissing = errors.New("its folder could not be created")
+
+// folderError is a Drive error while making or updating a folder's copy:
+// that folder failed, but the run carries on.
+type folderError struct{ err error }
+
+func (e *folderError) Error() string { return e.err.Error() }
+func (e *folderError) Unwrap() error { return e.err }
+
+// folderAPIErr wraps a Drive error from a folder step, leaving the daily
+// limit to stop the run.
+func (w *worker) folderAPIErr(err error) error {
+	if err = w.quotaOr(err); errors.Is(err, ErrDailyQuota) {
+		return err
+	}
+	return &folderError{err}
+}
+
+// settleFolder records a folder that could not be made, so the run carries
+// on without it. It returns errFolderMissing for such a folder, nil if err
+// was nil, and otherwise err, which stops the run.
+func (w *worker) settleFolder(ctx context.Context, f *drive.File, r *resolver, err error) error {
+	var fe *folderError
+	switch {
+	case errors.As(err, &fe):
+		r.markFailed(f.Id)
+		if ferr := w.fail(ctx, f, fe.err); ferr != nil {
+			return ferr
+		}
+		return errFolderMissing
+	case errors.Is(err, errFolderMissing):
+		if r.markFailed(f.Id) {
+			if berr := w.blocked(ctx, f, "its parent folder could not be created"); berr != nil {
+				return berr
+			}
+		}
+		return errFolderMissing
+	}
+	return err
+}
+
+func (r *resolver) set(src, dst string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dst[src] = dst
+}
+
+// dstParent is where a source item's copy belongs. Folders are created on
+// the way if needed (only from the single-threaded folder pass; the file
+// pass finds them recorded).
+func (w *worker) dstParent(ctx context.Context, f *drive.File, r *resolver) (string, error) {
+	if len(f.Parents) == 0 || f.Parents[0] == r.srcRoot {
+		return r.top, nil
+	}
+	p := f.Parents[0]
+	if d, ok := r.cached(p); ok {
+		return d, nil
+	}
+	it, err := w.s.DB.Get(ctx, state.Drive, p)
+	if err == nil && it.Status == state.StatusDone && it.DstID != "" {
+		if _, inRun := r.changed[p]; !inRun {
+			r.set(p, it.DstID)
+			return it.DstID, nil
+		}
+	}
+	if err != nil && !errors.Is(err, state.ErrNotFound) {
+		return "", err
+	}
+	var pf *drive.File
+	if c, ok := r.changed[p]; ok && c.File != nil {
+		pf = c.File
+	} else {
+		pf, err = w.s.Src.Files.Get(p).Fields(changeFields).Context(ctx).Do()
+		if isNotFound(err) {
+			return r.top, nil
+		}
+		if err != nil {
+			return "", w.quotaOr(fmt.Errorf("reading old Drive: %w", err))
+		}
+	}
+	if pf.MimeType != FolderMime || !pf.OwnedByMe || pf.Trashed {
+		return r.top, nil // a folder we do not copy: put the item at the top
+	}
+	d, err := w.ensureFolder(ctx, pf, r)
+	if err != nil {
+		return "", w.settleFolder(ctx, pf, r, err)
+	}
+	return d, nil
+}
+
+// ensureFolder makes sure a folder's copy exists, with the source's name
+// and in the right place, and returns its ID. A copy deleted in the new
+// account is created again: folders hold no content of their own.
+func (w *worker) ensureFolder(ctx context.Context, f *drive.File, r *resolver) (string, error) {
+	if d, ok := r.cached(f.Id); ok {
+		return d, nil
+	}
+	if r.isFailed(f.Id) {
+		return "", errFolderMissing
+	}
+	parent, err := w.dstParent(ctx, f, r)
+	if err != nil {
+		return "", err
+	}
+	db := w.s.DB
+	var cur *drive.File
+	it, err := db.Get(ctx, state.Drive, f.Id)
+	switch {
+	case err == nil && it.DstID != "":
+		cur, err = w.s.Dst.Files.Get(it.DstID).Fields(dstFields).Context(ctx).Do()
+		if isNotFound(err) || (err == nil && cur.Trashed) {
+			cur, err = nil, nil
+		}
+		if err != nil {
+			return "", w.folderAPIErr(fmt.Errorf("reading new Drive: %w", err))
+		}
+	case err != nil && !errors.Is(err, state.ErrNotFound):
+		return "", err
+	}
+	if cur == nil {
+		if cur, err = w.cp.FindCopy(ctx, f.Id); err != nil {
+			return "", w.folderAPIErr(err)
+		}
+	}
+	if cur == nil {
+		created, err := w.s.Dst.Files.Create(&drive.File{
+			Name: f.Name, MimeType: FolderMime, Parents: []string{parent},
+			AppProperties: map[string]string{drivecopy.PropSrcID: f.Id},
+		}).Fields("id").Context(ctx).Do()
+		if err != nil {
+			return "", w.folderAPIErr(fmt.Errorf("creating folder %q: %w", f.Name, err))
+		}
+		w.folders.Add(1)
+		// The folder exists now, so record it even if the run is stopping.
+		rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer stop()
+		ctx = rctx
+		if err := db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventCopied, SrcID: f.Id, Name: f.Name, Detail: "folder"}); err != nil {
+			return "", err
+		}
+		cur = created
+	} else if moved, err := w.place(ctx, cur, f.Name, parent, ""); err != nil {
+		if errors.Is(err, ErrDailyQuota) {
+			return "", err
+		}
+		return "", &folderError{err}
+	} else if moved != "" {
+		w.updated.Add(1)
+		if err := db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventUpdated, SrcID: f.Id, Name: f.Name, Detail: moved}); err != nil {
+			return "", err
+		}
+	}
+	r.set(f.Id, cur.Id)
+	return cur.Id, db.Put(ctx, state.Item{Service: state.Drive, SrcID: f.Id, DstID: cur.Id, SrcVersion: f.Name, Status: state.StatusDone})
+}
+
+// place renames and moves a copy to match the source. If srcModified is
+// set, the copy's modifiedTime and srcModified are set to it in the same
+// update, so an untouched copy still counts as untouched. It returns a
+// description of what changed, or "".
+func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcModified string) (string, error) {
+	var what []string
+	patch := &drive.File{}
+	if cur.Name != name {
+		patch.Name = name
+		what = append(what, fmt.Sprintf("renamed from %q", cur.Name))
+	}
+	call := w.s.Dst.Files.Update(cur.Id, patch).Fields("id")
+	if !slices.Contains(cur.Parents, parent) {
+		call = call.AddParents(parent)
+		if len(cur.Parents) > 0 {
+			call = call.RemoveParents(joinComma(cur.Parents))
+		}
+		what = append(what, "moved")
+	}
+	if len(what) == 0 && (srcModified == "" || srcModified == cur.AppProperties[drivecopy.PropSrcModified]) {
+		return "", nil
+	}
+	if srcModified != "" {
+		patch.ModifiedTime = srcModified
+		patch.AppProperties = map[string]string{drivecopy.PropSrcModified: srcModified}
+	}
+	if _, err := call.Context(ctx).Do(); err != nil {
+		return "", w.quotaOr(fmt.Errorf("updating %q in the new account: %w", name, err))
+	}
+	return joinWords(what), nil
+}
+
+// changedFile handles one changed (or new) source file.
+func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) error {
+	db := w.s.DB
+	it, err := db.Get(ctx, state.Drive, f.Id)
+	switch {
+	case errors.Is(err, state.ErrNotFound):
+		it = nil
+	case err != nil:
+		return err
+	case it.Status == state.StatusFailed && it.Attempts >= w.maxAttempts:
+		return nil
+	case it.Status == state.StatusSkipped && it.DstID == "":
+		w.already.Add(1) // not copyable; reported when first seen
+		return nil
+	}
+	if why, ok := notCopyable[f.MimeType]; ok && it == nil {
+		w.skipped.Add(1)
+		if err := db.Put(ctx, state.Item{Service: state.Drive, SrcID: f.Id, Status: state.StatusSkipped, LastError: why}); err != nil {
+			return err
+		}
+		return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventSkipped, SrcID: f.Id, Name: f.Name, Detail: why})
+	}
+	parent, err := w.dstParent(ctx, f, r)
+	if errors.Is(err, errFolderMissing) {
+		// Not a failure of this file: it is tried again, without using up
+		// its attempts, once its folder exists.
+		return w.blocked(ctx, f, errFolderMissing.Error())
+	}
+	if err != nil {
+		return w.fail(ctx, f, err)
+	}
+
+	if it == nil || it.DstID == "" {
+		return w.copyNew(ctx, f, parent)
+	}
+
+	cur, err := w.s.Dst.Files.Get(it.DstID).Fields(dstFields).Context(ctx).Do()
+	if isNotFound(err) || (err == nil && cur.Trashed) {
+		// Deleted in the new account by the person: leave it deleted.
+		if it.Status == state.StatusSkipped {
+			w.already.Add(1)
+			return nil
+		}
+		w.deletedDst.Add(1)
+		it.Status, it.LastError = state.StatusSkipped, "deleted in the new account"
+		if err := db.Put(ctx, *it); err != nil {
+			return err
+		}
+		return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventWarning, SrcID: f.Id, Name: f.Name,
+			Detail: "changed in the old account, but its copy was deleted in the new account; left deleted"})
+	}
+	if err != nil {
+		return w.fail(ctx, f, err)
+	}
+
+	sameContent := f.ModifiedTime == it.SrcVersion ||
+		(f.Md5Checksum != "" && f.Md5Checksum == cur.Md5Checksum)
+	if !sameContent {
+		// Content changed: CopyTo re-copies an untouched copy into the right
+		// folder with the new name, or reports a conflict.
+		res, err := w.copy(ctx, f, parent)
+		if err != nil || res == nil {
+			return err
+		}
+		return w.record(ctx, f, res)
+	}
+
+	// Same content: mirror a rename or move, and keep srcModified current
+	// on an untouched copy so later edits are judged correctly.
+	untouched := cur.ModifiedTime == cur.AppProperties[drivecopy.PropSrcModified]
+	stamp := ""
+	if untouched {
+		stamp = f.ModifiedTime
+	}
+	what, err := w.place(ctx, cur, f.Name, parent, stamp)
+	if err != nil {
+		return w.fail(ctx, f, err)
+	}
+	it.SrcVersion, it.Status, it.LastError = f.ModifiedTime, state.StatusDone, ""
+	if err := db.Put(ctx, *it); err != nil {
+		return err
+	}
+	if what == "" {
+		w.already.Add(1)
+		w.report(false, false)
+		return nil
+	}
+	w.updated.Add(1)
+	w.report(false, false)
+	return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventUpdated, SrcID: f.Id, Name: f.Name, Detail: what})
+}
+
+func (w *worker) copyNew(ctx context.Context, f *drive.File, parent string) error {
+	res, err := w.copy(ctx, f, parent)
+	if err != nil || res == nil {
+		return err
+	}
+	return w.record(ctx, f, res)
+}
+
+// copy runs CopyTo and counts a share left behind. A nil result with a nil
+// error means the failure was recorded.
+func (w *worker) copy(ctx context.Context, f *drive.File, parent string) (*drivecopy.Result, error) {
+	res, err := w.cp.CopyTo(ctx, f.Id, parent)
+	var cleanup *drivecopy.CleanupError
+	if errors.As(err, &cleanup) {
+		// The share is in the state's share record, and the next run
+		// removes it before copying anything.
+		w.sharesLeft.Add(1)
+		if res != nil && res.DestID != "" {
+			return res, nil
+		}
+	}
+	if err != nil {
+		return nil, w.fail(ctx, f, err)
+	}
+	return res, nil
+}
+
+// goneAtSource reports a copied item deleted or trashed in the old account.
+func (w *worker) goneAtSource(ctx context.Context, id string, f *drive.File) error {
+	it, err := w.s.DB.Get(ctx, state.Drive, id)
+	if errors.Is(err, state.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if it.Status != state.StatusDone && it.Status != state.StatusConflict {
+		return nil
+	}
+	name := ""
+	if f != nil {
+		name = f.Name
+	}
+	w.deletedSrc.Add(1)
+	return w.s.DB.AddEvent(ctx, w.runID, state.Event{Kind: state.EventDeleted, SrcID: id, Name: name,
+		Detail: "deleted or trashed in the old account; kept in the new one"})
+}
+
+func isNotFound(err error) bool {
+	var gerr *googleapi.Error
+	return errors.As(err, &gerr) && gerr.Code == http.StatusNotFound
+}
+
+func joinComma(s []string) string {
+	out := ""
+	for i, v := range s {
+		if i > 0 {
+			out += ","
+		}
+		out += v
+	}
+	return out
+}
+
+func joinWords(s []string) string {
+	out := ""
+	for i, v := range s {
+		if i > 0 {
+			out += " and "
+		}
+		out += v
+	}
+	return out
+}

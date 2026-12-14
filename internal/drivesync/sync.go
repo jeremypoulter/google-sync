@@ -69,16 +69,25 @@ type Progress struct {
 
 // Summary is what a run did.
 type Summary struct {
-	RunID     int64
-	Listed    int
-	Folders   int
-	Copied    int
-	Updated   int // re-copied because the source changed
-	Already   int
-	Skipped   int // not copyable, reported
-	Conflicts int // edited on both sides, left alone
-	Failed    int
-	GaveUp    int
+	RunID int64
+	// Incremental is true when the run read the change log rather than
+	// listing everything.
+	Incremental bool
+	Listed      int
+	Folders     int
+	Copied      int
+	Updated     int // re-copied because the source changed, or renamed or moved
+	Already     int
+	Skipped     int // not copyable, reported
+	Conflicts   int // edited on both sides, left alone
+	Failed      int
+	GaveUp      int
+	// DeletedAtSource counts copied files deleted or trashed in the old
+	// account since; they are kept in the new account.
+	DeletedAtSource int
+	// DeletedAtDest counts copies deleted or trashed in the new account
+	// whose source changed; they are left deleted.
+	DeletedAtDest int
 	// SharesLeft counts temporary shares that could not be removed; they
 	// are in the state's share record and removed at the next start.
 	SharesLeft int
@@ -125,7 +134,7 @@ const DefaultMaxAttempts = 5
 // listFields are the file fields every listing needs.
 const listFields = "id,name,mimeType,parents,modifiedTime,md5Checksum,size,trashed"
 
-// Run does one full sync.
+// Run does one sync: a full listing the first time, then incremental.
 func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	workers := s.Opt.Workers
 	if workers <= 0 {
@@ -141,83 +150,28 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	}
 	sum := &Summary{RunID: runID}
 	outcome := state.OutcomeFailed
-	w := &worker{s: s, runID: runID, maxAttempts: maxAttempts,
+	w := &worker{s: s, runID: runID, maxAttempts: maxAttempts, workers: workers,
 		cp: &drivecopy.Copier{Src: s.Src, Dst: s.Dst, DstEmail: s.DstEmail, Shares: shareRecord{s.DB, s.SrcEmail}}}
 	defer func() {
 		w.fill(sum)
 		_ = s.DB.EndRun(context.WithoutCancel(ctx), runID, outcome)
 	}()
 
-	start, err := s.Src.Changes.GetStartPageToken().Context(ctx).Do()
-	if err != nil {
-		return sum, fmt.Errorf("reading old Drive: %w", err)
+	var next string
+	cursor, err := s.DB.Cursor(ctx, state.Drive)
+	switch {
+	case err == nil:
+		sum.Incremental, w.incremental = true, true
+		next, err = s.incremental(ctx, w, cursor)
+	case errors.Is(err, state.ErrNotFound):
+		next, err = s.full(ctx, w)
 	}
-	root, err := s.Src.Files.Get("root").Fields("id").Context(ctx).Do()
-	if err != nil {
-		return sum, fmt.Errorf("reading old Drive: %w", err)
-	}
-	files, err := s.listOwned(ctx, w)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrDailyQuota), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		outcome = state.OutcomeInterrupted
 		return sum, err
-	}
-
-	// Folders first, parents before children, so every file has its folder.
-	tree := newTree(root.Id, files)
-	for _, f := range tree.foldersTopDown() {
-		if err := ctx.Err(); err != nil {
-			outcome = state.OutcomeInterrupted
-			return sum, err
-		}
-		if err := w.folder(ctx, f, tree); err != nil {
-			if errors.Is(err, ErrDailyQuota) {
-				outcome = state.OutcomeInterrupted
-			}
-			return sum, err
-		}
-	}
-
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	jobs := make(chan *drive.File, 100)
-	var wg sync.WaitGroup
-	// The first real worker error, kept even if the run was cancelled
-	// before it (cancel then keeps the earlier cause).
-	var workerErr firstErr
-	for range workers {
-		wg.Go(func() {
-			for f := range jobs {
-				if err := w.file(ctx, f, tree); err != nil {
-					workerErr.set(err)
-					cancel(err)
-				}
-			}
-		})
-	}
-feed:
-	for _, f := range files {
-		if f.MimeType == FolderMime {
-			continue
-		}
-		select {
-		case jobs <- f:
-		case <-ctx.Done():
-			break feed
-		}
-	}
-	close(jobs)
-	wg.Wait()
-
-	switch cause := context.Cause(ctx); {
-	case errors.Is(cause, ErrDailyQuota), errors.Is(workerErr.get(), ErrDailyQuota):
-		outcome = state.OutcomeInterrupted
-		return sum, ErrDailyQuota
-	case workerErr.get() != nil:
-		return sum, workerErr.get()
-	case cause != nil && !errors.Is(cause, context.Canceled):
-		return sum, cause
-	case ctx.Err() != nil:
-		outcome = state.OutcomeInterrupted
-		return sum, ctx.Err()
+	case err != nil:
+		return sum, err
 	}
 
 	failed, err := s.DB.Failed(ctx, state.Drive, 0)
@@ -229,12 +183,100 @@ feed:
 			sum.GaveUp++
 		}
 	}
-	if err := s.DB.SetCursor(ctx, state.Drive, start.StartPageToken); err != nil {
+	if err := s.DB.SetCursor(ctx, state.Drive, next); err != nil {
 		return sum, err
 	}
 	outcome = state.OutcomeCompleted
 	w.report(false, true)
 	return sum, nil
+}
+
+// full lists everything the old account owns and copies what is missing.
+// It returns the change token to continue from.
+func (s *Syncer) full(ctx context.Context, w *worker) (string, error) {
+	start, err := s.Src.Changes.GetStartPageToken().Context(ctx).Do()
+	if err != nil {
+		return "", w.quotaOr(fmt.Errorf("reading old Drive: %w", err))
+	}
+	root, err := s.Src.Files.Get("root").Fields("id").Context(ctx).Do()
+	if err != nil {
+		return "", w.quotaOr(fmt.Errorf("reading old Drive: %w", err))
+	}
+	files, err := s.listOwned(ctx, w)
+	if err != nil {
+		return "", err
+	}
+
+	// Folders first, parents before children, so every file has its folder.
+	tree := newTree(root.Id, files)
+	for _, f := range tree.foldersTopDown() {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := w.folder(ctx, f, tree); err != nil {
+			return "", err
+		}
+	}
+	var todo []*drive.File
+	for _, f := range files {
+		if f.MimeType != FolderMime {
+			todo = append(todo, f)
+		}
+	}
+	err = w.parallel(ctx, todo, func(ctx context.Context, f *drive.File) error {
+		return w.file(ctx, f, tree)
+	})
+	return start.StartPageToken, err
+}
+
+// parallel runs fn over files with the worker count. It returns the first
+// error that stopped the run, or the context's error.
+func (w *worker) parallel(ctx context.Context, files []*drive.File, fn func(context.Context, *drive.File) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	jobs := make(chan *drive.File, 100)
+	var wg sync.WaitGroup
+	// The first real worker error, kept even if the run was cancelled
+	// before it (cancel then keeps the earlier cause).
+	var workerErr firstErr
+	for range w.workers {
+		wg.Go(func() {
+			for f := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				if err := fn(ctx, f); err != nil {
+					workerErr.set(err)
+					cancel(err)
+				}
+			}
+		})
+	}
+feed:
+	for _, f := range files {
+		select {
+		case jobs <- f:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	cause := context.Cause(ctx)
+	switch werr := workerErr.get(); {
+	case errors.Is(cause, ErrDailyQuota), errors.Is(werr, ErrDailyQuota):
+		return ErrDailyQuota
+	case werr != nil:
+		return werr
+	}
+	return cause
+}
+
+func (w *worker) quotaOr(err error) error {
+	if retry.IsDailyQuota(err) {
+		return ErrDailyQuota
+	}
+	return err
 }
 
 // listOwned lists every non-trashed file and folder the old account owns.
@@ -337,8 +379,11 @@ type worker struct {
 	cp          *drivecopy.Copier
 	runID       int64
 	maxAttempts int
+	workers     int
+	incremental bool
 
 	listed, folders, copied, updated, already, skipped, conflicts, failed, sharesLeft atomic.Int64
+	deletedSrc, deletedDst                                                            atomic.Int64
 }
 
 func (w *worker) fill(sum *Summary) {
@@ -347,6 +392,7 @@ func (w *worker) fill(sum *Summary) {
 	sum.Already, sum.Skipped = int(w.already.Load()), int(w.skipped.Load())
 	sum.Conflicts, sum.Failed = int(w.conflicts.Load()), int(w.failed.Load())
 	sum.SharesLeft = int(w.sharesLeft.Load())
+	sum.DeletedAtSource, sum.DeletedAtDest = int(w.deletedSrc.Load()), int(w.deletedDst.Load())
 }
 
 func (w *worker) report(listing, finished bool) {
@@ -451,19 +497,9 @@ func (w *worker) file(ctx context.Context, f *drive.File, t *tree) error {
 		// its attempts, once its folder exists.
 		return w.blocked(ctx, f, "its folder could not be created")
 	}
-	res, err := w.cp.CopyTo(ctx, f.Id, parent)
-	var cleanup *drivecopy.CleanupError
-	if errors.As(err, &cleanup) {
-		// The share is in the state's share record, and the next run
-		// removes it before copying anything.
-		w.sharesLeft.Add(1)
-		if res == nil || res.DestID == "" {
-			return w.fail(ctx, f, err)
-		}
-		err = nil
-	}
-	if err != nil {
-		return w.fail(ctx, f, err)
+	res, err := w.copy(ctx, f, parent)
+	if err != nil || res == nil {
+		return err
 	}
 	return w.record(ctx, f, res)
 }
