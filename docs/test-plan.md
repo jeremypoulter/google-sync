@@ -201,6 +201,8 @@ checklist.
   (its labels, its Sent state) is then never imported. Decide whether that is
   acceptable, or whether a skipped message should at least get the old labels
   added. Test with G15 and with forwarding switched on for a day.
+  **Decision (Jeremy, 2026-12-14): acceptable.** A skipped duplicate is fine,
+  so G15 passing means "Already in the new account".
 - **Pass:** nothing missing, nothing doubled, nothing sent to anyone.
 
 ### E. Drive copy (M0 spike, M1 full)
@@ -246,7 +248,7 @@ Run a full sync, then change the source and run again.
 | New email arrives | Copied once |
 | Label added to or removed from an existing email | Label change mirrored, decide and document |
 | Email deleted at source | Not deleted in new account (tool never deletes); reported |
-| New Drive file; file edited | New file copied; edited file updated (the M0 spike skips edited files, M1 must use `srcModified`) |
+| New Drive file; file edited | New file copied; edited file updated **only if the copy in the new account has not been modified since it was made**, otherwise skip it and warn (Jeremy's decision, 2026-12-14). The M0 spike skips edited files; M1 must use `srcModified` and the destination's `modifiedTime`. Test both: edit only the source (updated), then edit both (warning, nothing overwritten) |
 | Drive file renamed, moved, deleted | Rename and move mirrored; delete not mirrored, reported |
 | Copy deleted or trashed in the new account | Decide: re-copy or leave alone; document |
 | New event, edited event, deleted event | Mirrored (deletions included, as decided for calendar) |
