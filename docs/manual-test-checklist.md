@@ -287,4 +287,9 @@ Copy a row per test run.
 | 2026-12-13 | dev | 3: token-check day 0 | Pass | Both refresh OK. Day-8 run due after Mon 21 Dec 16:30; will fail with invalid_grant while the app is still in Testing (7-day token limit). |
 | 2026-12-13 | dev | 2: D01 sharing after copy | Pass | TEST-OLD's D01 no longer shared with synctest348@ (temporary share removed). |
 | 2026-12-14 | dev | 3: re-sign-in after publishing | Pass | App now In production (privacy/terms from PR 3, no logo). Both accounts signed in again, unverified-app screen shown and passable. 8-day token-check due Tue 22 Dec about 10:30. |
+| 2026-12-14 | dev | 1: wrong account, old side picks @gmail.com | Pass | "synctest348@gmail.com is not a Workspace account ... Nothing was saved". |
+| 2026-12-14 | dev | 1: wrong account, new side picks Workspace | Pass | "test@bigjungle.net is a Workspace account (bigjungle.net) ... Nothing was saved". |
+| 2026-12-14 | dev | 1: wrong domain | Pass | "test@bigjungle.net is on bigjungle.net, expected an account on example.com". |
+| 2026-12-14 | dev | 1: cancel on Google's screen | Not tested | Link timed out with no redirect, so either Cancel was not clicked or "Back to safety" on the unverified-app screen does not redirect. Retry using the consent screen's own Cancel. |
+| 2026-12-14 | dev | 1: abandon (close tab) | Fail (note) | The command waits the full 10 min, then ends with only "waiting for sign-in: context deadline exceeded". Ctrl+C stops it cleanly ("context canceled"). Suggest a clearer timeout message and a --timeout flag. |
 | | | | | |
