@@ -123,31 +123,11 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 	cp := &drivecopy.Copier{Src: src, Dst: dst, DstEmail: dstAcct.Email, DstFolder: *folder}
 
 	// Remove any temporary shares an earlier run could not clean up.
-	if len(p.PendingUnshares) > 0 {
-		srcAcct := p.Accounts[config.RoleOld]
-		if srcAcct == nil {
-			return errors.New("old account: not signed in (run: gmigrate signin old)")
-		}
-		mine, others := p.PendingUnsharesFor(srcAcct.Email)
-		if len(others) > 0 {
-			return fail(p, profile.CheckDriveCopy, fmt.Errorf("temporary shares from an earlier run belong to another old account (%s); sign in to that account again to remove them", others[0].SourceEmail))
-		}
-		var still []profile.PendingUnshare
-		for _, pu := range mine {
-			if err := cp.Unshare(ctx, pu.FileID, pu.PermID); err != nil {
-				fmt.Fprintf(out, "Still cannot remove the temporary share on %s: %v\n", pu.FileID, err)
-				still = append(still, pu)
-				continue
-			}
-			fmt.Fprintf(out, "Removed a leftover temporary share on %s\n", pu.FileID)
-		}
-		p.PendingUnshares = still
-		if err := p.Save(); err != nil {
+	if err := removeLeftoverShares(ctx, p, cp, out); err != nil {
+		if errors.Is(err, errNotSignedIn) {
 			return err
 		}
-		if len(still) > 0 {
-			return fail(p, profile.CheckDriveCopy, errors.New("temporary shares from an earlier run are still in place; try again later"))
-		}
+		return fail(p, profile.CheckDriveCopy, err)
 	}
 
 	id := *fileID
@@ -199,6 +179,42 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "WARNING: %s\n", res.Warning)
 	}
 	return p.SetCheck(profile.CheckDriveCopy, true, fmt.Sprintf("%q -> %s", res.Name, res.DestID))
+}
+
+var errNotSignedIn = errors.New("old account: not signed in (run: gmigrate signin old)")
+
+// removeLeftoverShares removes temporary shares an earlier run could not
+// clean up. It fails if any are still in place, because a later copy could
+// otherwise mistake a leftover temporary share for a share the person made.
+func removeLeftoverShares(ctx context.Context, p *profile.Profile, cp *drivecopy.Copier, out io.Writer) error {
+	if len(p.PendingUnshares) == 0 {
+		return nil
+	}
+	srcAcct := p.Accounts[config.RoleOld]
+	if srcAcct == nil {
+		return errNotSignedIn
+	}
+	mine, others := p.PendingUnsharesFor(srcAcct.Email)
+	if len(others) > 0 {
+		return fmt.Errorf("temporary shares from an earlier run belong to another old account (%s); sign in to that account again to remove them", others[0].SourceEmail)
+	}
+	var still []profile.PendingUnshare
+	for _, pu := range mine {
+		if err := cp.Unshare(ctx, pu.FileID, pu.PermID); err != nil {
+			fmt.Fprintf(out, "Still cannot remove the temporary share on %s: %v\n", pu.FileID, err)
+			still = append(still, pu)
+			continue
+		}
+		fmt.Fprintf(out, "Removed a leftover temporary share on %s\n", pu.FileID)
+	}
+	p.PendingUnshares = still
+	if err := p.Save(); err != nil {
+		return err
+	}
+	if len(still) > 0 {
+		return errors.New("temporary shares from an earlier run are still in place; try again later")
+	}
+	return nil
 }
 
 func cmdTokenCheck(ctx context.Context, args []string, out io.Writer) error {

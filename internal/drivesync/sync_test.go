@@ -1,0 +1,275 @@
+package drivesync
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jeremypoulter/google-sync/internal/drivecopy"
+	"github.com/jeremypoulter/google-sync/internal/fakedrive"
+	"github.com/jeremypoulter/google-sync/internal/state"
+)
+
+const dstEmail = "me@gmail.example"
+
+type env struct {
+	src, dst *fakedrive.Server
+	db       *state.DB
+	sy       *Syncer
+	mu       sync.Mutex
+	left     []string
+}
+
+func setup(t *testing.T) *env {
+	t.Helper()
+	src, srcSvc := fakedrive.New(t, "me@family.example", "s")
+	dst, dstSvc := fakedrive.New(t, dstEmail, "d")
+	dst.Source = src
+	src.PageSize = 5
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	e := &env{src: src, dst: dst, db: db}
+	e.sy = &Syncer{Src: srcSvc, Dst: dstSvc, DB: db, DstEmail: dstEmail, Opt: Options{Workers: 3},
+		LeftShare: func(fileID, permID string) error {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.left = append(e.left, fileID)
+			return nil
+		}}
+	return e
+}
+
+// seed builds:
+//
+//	A/            a1.txt
+//	A/B/          b1.txt, Plan (Doc)
+//	A/B/C/        c1.txt
+//	top.txt
+//	link (shortcut), Not mine (shared with me), Old (trashed)
+func (e *env) seed() map[string]string {
+	ids := map[string]string{}
+	ids["A"] = e.src.AddFolder("A", "")
+	ids["B"] = e.src.AddFolder("B", ids["A"])
+	ids["C"] = e.src.AddFolder("C", ids["B"])
+	ids["a1"] = e.src.AddFile(&fakedrive.File{Name: "a1.txt", Parents: []string{ids["A"]}, Content: "a1"})
+	ids["b1"] = e.src.AddFile(&fakedrive.File{Name: "b1.txt", Parents: []string{ids["B"]}, Content: "b1"})
+	ids["plan"] = e.src.AddFile(&fakedrive.File{Name: "Plan", MimeType: "application/vnd.google-apps.document", Parents: []string{ids["B"]}})
+	ids["c1"] = e.src.AddFile(&fakedrive.File{Name: "c1.txt", Parents: []string{ids["C"]}, Content: "c1"})
+	ids["top"] = e.src.AddFile(&fakedrive.File{Name: "top.txt", Content: "top"})
+	ids["link"] = e.src.AddFile(&fakedrive.File{Name: "link", MimeType: "application/vnd.google-apps.shortcut"})
+	ids["theirs"] = e.src.AddFile(&fakedrive.File{Name: "Not mine", NotOwned: true, Content: "x"})
+	ids["old"] = e.src.AddFile(&fakedrive.File{Name: "Old", Trashed: true, Content: "x"})
+	return ids
+}
+
+func (e *env) dstPaths() []string {
+	var out []string
+	for _, f := range e.dst.Files(false) {
+		out = append(out, e.dst.Path(f.ID))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestFullSyncRecreatesTree(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	ids := e.seed()
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"A", "A/B", "A/B/C", "A/B/C/c1.txt", "A/B/Plan", "A/B/b1.txt", "A/a1.txt", "top.txt"}
+	if got := e.dstPaths(); !slices.Equal(got, want) {
+		t.Fatalf("destination tree\n got %v\nwant %v", got, want)
+	}
+	if sum.Folders != 3 || sum.Copied != 5 || sum.Skipped != 1 || sum.Failed != 0 {
+		t.Fatalf("summary %+v", sum)
+	}
+	// Every copy carries its source ID; temporary shares are gone.
+	for _, f := range e.dst.Files(false) {
+		if f.AppProps[drivecopy.PropSrcID] == "" {
+			t.Errorf("%s has no srcId", f.Name)
+		}
+	}
+	for _, k := range []string{"a1", "b1", "plan", "c1", "top"} {
+		if p := e.src.Get(ids[k]).Perms; len(p) != 0 {
+			t.Errorf("%s still shared: %+v", k, p)
+		}
+	}
+	if c, err := e.db.Cursor(ctx, state.Drive); err != nil || c == "" {
+		t.Errorf("cursor %q %v", c, err)
+	}
+	ev, _ := e.db.Events(ctx, sum.RunID)
+	if !slices.ContainsFunc(ev, func(x state.Event) bool { return x.Kind == state.EventSkipped && x.Name == "link" }) {
+		t.Error("shortcut not reported")
+	}
+
+	// Again: nothing copied.
+	copies := e.dst.Copies
+	sum, err = e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Copied != 0 || sum.Folders != 0 || e.dst.Copies != copies {
+		t.Fatalf("second run %+v", sum)
+	}
+}
+
+func TestIntoFolder(t *testing.T) {
+	e := setup(t)
+	e.seed()
+	into := e.dst.AddFolder("From old account", "")
+	e.sy.Opt.DstFolder = into
+	if _, err := e.sy.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range e.dstPaths() {
+		if !strings.HasPrefix(p, "From old account") {
+			t.Errorf("%s outside the target folder", p)
+		}
+	}
+}
+
+func TestLostStateRebuildsWithoutDuplicates(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed()
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := e.dstPaths()
+	db2, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	e.sy.DB = db2
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Copied != 0 || sum.Folders != 0 {
+		t.Fatalf("rebuild run %+v", sum)
+	}
+	if got := e.dstPaths(); !slices.Equal(got, before) {
+		t.Fatalf("tree changed:\n%v\n%v", before, got)
+	}
+}
+
+func TestFailuresRetriedAndFolderFailureBlocksChildren(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	ids := e.seed()
+	var folderCreates atomic.Int32
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		// Fail creating the first folder (A) once.
+		if r.Method == http.MethodPost && r.URL.Path == "/files" && folderCreates.Add(1) == 1 {
+			return http.StatusBadRequest, "invalid"
+		}
+		return 0, ""
+	})
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A failed, so B and C and their four files failed; top.txt copied.
+	if sum.Copied != 1 || sum.Failed != 7 {
+		t.Fatalf("first run %+v", sum)
+	}
+	if it, _ := e.db.Get(ctx, state.Drive, ids["c1"]); it == nil || it.Status != state.StatusFailed {
+		t.Fatalf("c1 %+v", it)
+	}
+	e.dst.SetFault(nil)
+	sum, err = e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Copied != 4 || sum.Folders != 3 || sum.Failed != 0 {
+		t.Fatalf("second run %+v", sum)
+	}
+	if n := len(e.dstPaths()); n != 8 {
+		t.Fatalf("dest %v", e.dstPaths())
+	}
+}
+
+func TestCancelThenResume(t *testing.T) {
+	e := setup(t)
+	for i := range 30 {
+		e.src.AddFile(&fakedrive.File{Name: "f" + string(rune('a'+i%26)) + string(rune('0'+i/26)), Content: "x"})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.sy.Progress = func(p Progress) {
+		if p.Copied >= 5 {
+			cancel()
+		}
+	}
+	if _, err := e.sy.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v", err)
+	}
+	e.sy.Progress = nil
+	if _, err := e.sy.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.dst.Files(false)); n != 30 {
+		t.Fatalf("dest has %d, want 30", n)
+	}
+	for _, f := range e.src.Files(false) {
+		if len(f.Perms) != 0 {
+			t.Errorf("%s still shared after cancel", f.Name)
+		}
+	}
+}
+
+func TestDailyQuotaStops(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed()
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/copy") {
+			return http.StatusForbidden, "dailyLimitExceeded"
+		}
+		return 0, ""
+	})
+	if _, err := e.sy.Run(ctx); !errors.Is(err, ErrDailyQuota) {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := e.db.Cursor(ctx, state.Drive); !errors.Is(err, state.ErrNotFound) {
+		t.Error("cursor saved after an incomplete run")
+	}
+	e.dst.SetFault(nil)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.dstPaths()); n != 8 {
+		t.Fatalf("dest %v", e.dstPaths())
+	}
+}
+
+func TestLeftoverShareIsHandedBack(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	id := e.src.AddFile(&fakedrive.File{Name: "x.txt", Content: "x"})
+	e.src.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodDelete {
+			return http.StatusInternalServerError, "backendError"
+		}
+		return 0, ""
+	})
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Copied != 1 || len(e.left) != 1 || e.left[0] != id {
+		t.Fatalf("sum %+v left %v", sum, e.left)
+	}
+}

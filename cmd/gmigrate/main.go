@@ -31,6 +31,7 @@ Usage:
 Commands:
   signin old|new     Sign in to the old Workspace account or the new account
   sync gmail         Copy the whole mailbox; run again to copy what is new
+  sync drive         Copy everything you own in My Drive, with its folders
   status             Show signed-in accounts and which M0 checks have passed
   version            Print the version
 
@@ -95,14 +96,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "sync":
 		if len(args) < 2 {
-			err = usageError("sync needs a service: gmail")
+			err = usageError("sync needs a service: gmail or drive")
 			break
 		}
 		switch args[1] {
 		case "gmail":
 			err = cmdSyncGmail(ctx, args[2:], stdout)
+		case "drive":
+			err = cmdSyncDrive(ctx, args[2:], stdout)
 		default:
-			err = usageError("unknown sync service %q: use gmail", args[1])
+			err = usageError("unknown sync service %q: use gmail or drive", args[1])
 		}
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)

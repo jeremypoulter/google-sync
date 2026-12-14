@@ -44,6 +44,11 @@ type Result struct {
 	// Warning is set when the source changed but the copy in the new account
 	// was edited too, so it was left as it is rather than overwritten.
 	Warning string
+	// Conflict is true when Warning is about both sides being edited.
+	Conflict bool
+	// SrcModified is the source modifiedTime recorded on the copy: the
+	// value after the temporary share was removed, which itself moves it.
+	SrcModified string
 }
 
 // Copier copies files between two Drive services.
@@ -59,8 +64,14 @@ type Copier struct {
 
 const srcFields = "id,name,mimeType,modifiedTime,md5Checksum,size,trashed,capabilities(canCopy,canShare,canDownload)"
 
-// Copy copies one file by its source ID.
-func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error) {
+// Copy copies one file by its source ID into DstFolder.
+func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
+	return c.CopyTo(ctx, srcID, c.DstFolder)
+}
+
+// CopyTo copies one file by its source ID into the given destination folder
+// ("" means My Drive). An existing copy is left where it is.
+func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Result, err error) {
 	f, err := c.Src.Files.Get(srcID).Fields(srcFields).SupportsAllDrives(true).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("reading source file %s: %w", srcID, err)
@@ -68,7 +79,7 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 	if f.MimeType == "application/vnd.google-apps.folder" {
 		return nil, fmt.Errorf("%q is a folder; the spike copies single files", f.Name)
 	}
-	res = &Result{SourceID: f.Id, Name: f.Name, MimeType: f.MimeType}
+	res = &Result{SourceID: f.Id, Name: f.Name, MimeType: f.MimeType, SrcModified: f.ModifiedTime}
 
 	existing, err := c.FindCopy(ctx, f.Id)
 	if err != nil {
@@ -78,12 +89,16 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 	if existing != nil {
 		res.DestID, res.DestLink, res.Skipped = existing.Id, existing.WebViewLink, true
 		recorded := existing.AppProperties[PropSrcModified]
+		if recorded != "" {
+			res.SrcModified = recorded
+		}
 		switch {
 		case recorded == "" || recorded == f.ModifiedTime:
 			return res, nil // unchanged (or from before we recorded it)
 		case existing.ModifiedTime != recorded:
 			// The source was edited, but so was the copy: do not overwrite.
 			res.Warning = fmt.Sprintf("%q was edited in the old account and also in the new account, so the new copy was left as it is. Compare them and copy by hand if needed.", f.Name)
+			res.Conflict = true
 			return res, nil
 		}
 		// Source edited, copy untouched: make a fresh copy, then trash the old.
@@ -105,8 +120,8 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 	// the source's folder (and inherit its sharing) if the new account can
 	// see that folder.
 	meta.Parents = []string{"root"}
-	if c.DstFolder != "" {
-		meta.Parents = []string{c.DstFolder}
+	if dstFolder != "" {
+		meta.Parents = []string{dstFolder}
 	}
 
 	permID, created, err := c.share(ctx, f.Id)
@@ -128,8 +143,12 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 			// so record the value as it is now. Otherwise every later run
 			// would think the source had been edited.
 			if res != nil && res.DestID != "" && !res.Skipped {
-				if rerr := c.rerecordModified(ctx, f.Id, res.DestID); rerr != nil && res.Warning == "" {
+				mod, rerr := c.rerecordModified(ctx, f.Id, res.DestID)
+				if rerr != nil && res.Warning == "" {
 					res.Warning = fmt.Sprintf("copied, but could not record the source's final modified time, so the next run may copy it again: %v", rerr)
+				}
+				if rerr == nil {
+					res.SrcModified = mod
 				}
 			}
 		}()
@@ -155,18 +174,18 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 // rerecordModified stores the source's current modifiedTime on the copy, both
 // as srcModified and as the copy's own modifiedTime, which keeps "the copy is
 // unmodified" meaning modifiedTime == srcModified.
-func (c *Copier) rerecordModified(ctx context.Context, srcID, destID string) error {
+func (c *Copier) rerecordModified(ctx context.Context, srcID, destID string) (string, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	f, err := c.Src.Files.Get(srcID).Fields("modifiedTime").SupportsAllDrives(true).Context(cctx).Do()
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, err = c.Dst.Files.Update(destID, &drive.File{
 		ModifiedTime:  f.ModifiedTime,
 		AppProperties: map[string]string{PropSrcModified: f.ModifiedTime},
 	}).Context(cctx).Do()
-	return err
+	return f.ModifiedTime, err
 }
 
 // FindCopy returns the destination file tagged with srcId, or nil.
