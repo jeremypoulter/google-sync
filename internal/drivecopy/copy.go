@@ -122,6 +122,15 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 				} else {
 					err = errors.Join(err, cleanup)
 				}
+				return
+			}
+			// Sharing and unsharing move the source's modifiedTime forward,
+			// so record the value as it is now. Otherwise every later run
+			// would think the source had been edited.
+			if res != nil && res.DestID != "" && !res.Skipped {
+				if rerr := c.rerecordModified(ctx, f.Id, res.DestID); rerr != nil && res.Warning == "" {
+					res.Warning = fmt.Sprintf("copied, but could not record the source's final modified time, so the next run may copy it again: %v", rerr)
+				}
 			}
 		}()
 	}
@@ -141,6 +150,23 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (res *Result, err error
 		}
 	}
 	return res, nil
+}
+
+// rerecordModified stores the source's current modifiedTime on the copy, both
+// as srcModified and as the copy's own modifiedTime, which keeps "the copy is
+// unmodified" meaning modifiedTime == srcModified.
+func (c *Copier) rerecordModified(ctx context.Context, srcID, destID string) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	f, err := c.Src.Files.Get(srcID).Fields("modifiedTime").SupportsAllDrives(true).Context(cctx).Do()
+	if err != nil {
+		return err
+	}
+	_, err = c.Dst.Files.Update(destID, &drive.File{
+		ModifiedTime:  f.ModifiedTime,
+		AppProperties: map[string]string{PropSrcModified: f.ModifiedTime},
+	}).Context(cctx).Do()
+	return err
 }
 
 // FindCopy returns the destination file tagged with srcId, or nil.

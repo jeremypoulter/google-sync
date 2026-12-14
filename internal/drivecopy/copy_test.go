@@ -89,6 +89,7 @@ type fakeDst struct {
 	// modified time recorded on it and its own modified time.
 	existingSrcMod, existingDstMod string
 	trashed                        []string
+	patches                        []drive.File
 }
 
 func (d *fakeDst) handler() http.Handler {
@@ -123,6 +124,7 @@ func (d *fakeDst) handler() http.Handler {
 	mux.HandleFunc("PATCH /files/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var f drive.File
 		_ = json.NewDecoder(r.Body).Decode(&f)
+		d.patches = append(d.patches, f)
 		if f.Trashed {
 			d.trashed = append(d.trashed, r.PathValue("id"))
 		}
@@ -193,6 +195,16 @@ func TestCopyEditedSourceReplacesUntouchedCopy(t *testing.T) {
 	}
 	if !src.unshared {
 		t.Error("temporary share was not removed")
+	}
+	// After unsharing, the source's modified time is re-recorded on the copy.
+	var rerecorded bool
+	for _, p := range dst.patches {
+		if p.AppProperties[PropSrcModified] == srcMod && p.ModifiedTime == srcMod {
+			rerecorded = true
+		}
+	}
+	if !rerecorded {
+		t.Errorf("source modified time not re-recorded after unsharing: %+v", dst.patches)
 	}
 }
 
