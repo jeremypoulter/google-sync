@@ -301,4 +301,7 @@ Copy a row per test run.
 | 2026-12-14 | dev | 1: wrong domain | Pass | "test@bigjungle.net is on bigjungle.net, expected an account on example.com". |
 | 2026-12-14 | dev | 1: cancel on consent screen | Pass | Command ends at once with "access was denied. If Google said the app is blocked by your organisation, ask the Workspace admin to mark the client ID as Trusted ...; otherwise make sure every permission box was ticked". Clear. (Earlier "Back to safety" on the unverified-app screen sends nothing back, so the command just waited.) |
 | 2026-12-14 | dev | 1: abandon (close tab) | Fail (note) | The command waits the full 10 min, then ends with only "waiting for sign-in: context deadline exceeded". Ctrl+C stops it cleanly ("context canceled"). Suggest a clearer timeout message and a --timeout flag. |
+| 2026-12-14 | dev + claude/m0-fixes | 2: copy changes the source's last-modified time | Finding | Share + unshare move the old file's modifiedTime forward a few seconds each time, so Stage 2's "last-modified unchanged" cannot hold for share-then-copy. Sharing itself is restored. |
+| 2026-12-14 | claude/m0-fixes | 2/6: source edited, copy untouched | Pass | First run "Updated" (new copy, old moved to trash), second run "Already copied". Needed a fix: the source's modifiedTime was re-recorded after unsharing, otherwise every run looked like an edit. |
+| 2026-12-14 | claude/m0-fixes | 2/6: source and copy both edited | Pass | "Not copied again" plus WARNING; copy left as edited, on repeated runs. |
 | | | | | |
