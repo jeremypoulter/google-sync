@@ -5,7 +5,9 @@ stage until the gate passes. The reasoning and the seed items (G01, D06 and
 so on) are in [test-plan.md](test-plan.md). Stages marked *M1* or *M2* wait
 for that milestone.
 
-Commands are PowerShell in the folder holding `gmigrate.exe`. Use
+Commands are PowerShell, run from the `dist` folder holding `gmigrate.exe`. PowerShell
+does not search the current folder, so where a command below says `gmigrate`
+type `.\gmigrate.exe` (or add `dist` to `PATH`). Use
 `--profile test` on every command in stages 1 to 7 so test tokens never mix
 with real ones.
 
@@ -111,10 +113,13 @@ seed email again so it is the most recent and run without `--message`.
 - [ ] D06 MP4: press Ctrl+C mid-copy. Check D06's sharing in TEST-OLD. If
       TEST-NEW is still listed, run `spike drive` again and confirm it says
       "Removed a leftover temporary share".
-- [ ] `gmigrate status --profile test` shows checks 3 and 4 passed.
+- [ ] Run `spike drive` on D01 once more ("Already copied" records check 4 as
+      passed again after any cancelled copy above), then
+      `gmigrate status --profile test` shows checks 3 and 4 passed.
 
-**Gate 2:** every copy matches, duplicates are detected, no shares left on
-source files, nothing changed in TEST-OLD.
+**Gate 2:** every copy matches, duplicates are detected, no temporary
+shares left on source files (shares that existed before, such as D13's, are
+kept), nothing changed in TEST-OLD.
 
 ---
 
@@ -133,16 +138,18 @@ fresh to both accounts), after the 8-day check has passed:
 - [ ] Remove GMigrate from TEST-NEW's
       [Third-party connections](https://myaccount.google.com/connections).
       `token-check --profile revoke`: names the new account, says the token was
-      rejected, suggests signing in again. `signin new` recovers.
+      rejected, suggests signing in again. `signin new --profile revoke` recovers.
 - [ ] Change TEST-OLD's password. Same expectations for the old account.
 - [ ] Admin console: set GMigrate from Trusted to Limited (or remove it).
-      `token-check` fails clearly for the old account; a new `signin old` is
+      `token-check --profile revoke` fails clearly for the old account; a new
+      `signin old --profile revoke` is
       blocked by the organisation. Set it back to Trusted; sign-in works again
       (may take a few minutes).
 - [ ] Suspend TEST-OLD for a moment. Clear error. Unsuspend.
 - [ ] Copy the `revoke` profile folder to another Windows user (or PC) and run
-      `status --profile revoke` there: tokens fail to decrypt with a clear error.
-- [ ] Edit one byte of `tokens\new.tok`: clear error; `signin new` recovers.
+      `token-check --profile revoke` there (`status` hides decryption errors and
+      just omits the token age): tokens fail to decrypt with a clear error.
+- [ ] Edit one byte of `tokens\new.tok`: clear error; `signin new --profile revoke` recovers.
 - [ ] Delete the `revoke` profile and remove GMigrate from both accounts'
       Third-party connections.
 
@@ -206,7 +213,9 @@ the documented warnings.
   - [ ] Label added to an old email; label removed from another: as designed.
   - [ ] Email deleted: still present in TEST-NEW; reported.
   - [ ] New Drive file: copied once.
-  - [ ] D02 edited: TEST-NEW copy updated.
+  - [ ] D02 edited in TEST-OLD only: TEST-NEW copy updated (old copy in the trash).
+  - [ ] D02 edited in **both** accounts, then synced: a warning is shown, the
+        TEST-NEW content is left exactly as edited, nothing is overwritten.
   - [ ] A file renamed and another moved to a different folder: mirrored.
   - [ ] A file deleted: still present in TEST-NEW; reported.
   - [ ] *(M2)* New event, edited event, one instance of C02 cancelled: mirrored.

@@ -297,8 +297,10 @@ Run a full sync, then change the source and run again.
 
 1. Choose the family member with the smallest, least critical account. Check
    their sizes in the Admin console against 15 GB free in the new account.
-2. Run M1/M2 sync (or the M0 spike if that is all that exists) against their
-   real accounts on their own PC, with them present.
+2. Run the M1/M2 sync against their real accounts on their own PC, with them
+   present. Do not use the M0 spike for this: it copies one email or file per
+   command and has no incremental sync, so it can only serve as a clearly
+   scoped spike, not a dry run.
 3. They spend a week using both accounts: everything they look for in the new
    account should be there. Keep a list of anything missing.
 4. Run incremental syncs during that week; check no duplicates.
