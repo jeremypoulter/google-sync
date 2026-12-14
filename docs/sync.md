@@ -26,6 +26,16 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 - A message already in the new account with the same `Message-ID` header is
   not imported again. That also covers mail sent between the two accounts,
   which is fine (decided 2026-12-14).
+- The first run checks every message. Later runs read Gmail's change history
+  since the last run, so they take seconds when little has changed:
+  - new mail is copied;
+  - label changes in the old account (read/unread, starred, archived, user
+    labels) are mirrored onto the copy. Only the change is applied, so labels
+    you add or remove in the new account yourself are left alone;
+  - messages deleted, or moved to Trash or Spam, in the old account are
+    **kept** in the new one and listed in the run's report.
+  Gmail keeps that history for about a week. If more time has passed, the run
+  says so and checks every message instead, which copies nothing twice.
 - A message that fails is recorded and retried on the next run, up to five
   runs; after that it is no longer retried, and the end of each run lists
   those messages with their last error.
@@ -44,3 +54,12 @@ through `state.db`, so after losing it such messages are imported again.
 The state file belongs to one pair of accounts. A sync refuses to run if
 the profile is now signed in to a different old or new account; use a
 separate `--profile` for that.
+
+## Signing in again after M0
+
+Mirroring label changes needs the new account's `gmail.modify` permission,
+which the M0 build did not ask for. An account signed in with the M0 build
+can still do the first full sync, but the first time a later run needs to
+change a label it stops and asks you to run `gmigrate signin new` again.
+Signing in again restarts the 8-day token age, so if the M0 token check is
+still running, wait until it has passed first.

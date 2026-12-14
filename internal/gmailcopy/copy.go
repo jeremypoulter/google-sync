@@ -87,7 +87,7 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 		}
 	}
 
-	labelIDs, names, err := c.mapLabels(ctx, msg.LabelIds)
+	labelIDs, names, err := c.mapLabels(ctx, msg.LabelIds, true)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +108,31 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 	return res, nil
 }
 
+// ModifyLabels adds and removes labels on a message in the new account.
+// add and remove are source label IDs; user labels are mapped by name (with
+// the prefix) and created when added. A removed label that does not exist in
+// the new account is ignored.
+func (c *Copier) ModifyLabels(ctx context.Context, dstID string, add, remove []string) error {
+	addIDs, _, err := c.mapLabels(ctx, add, true)
+	if err != nil {
+		return err
+	}
+	removeIDs, _, err := c.mapLabels(ctx, remove, false)
+	if err != nil {
+		return err
+	}
+	if len(addIDs) == 0 && len(removeIDs) == 0 {
+		return nil
+	}
+	_, err = c.Dst.Users.Messages.Modify("me", dstID, &gmail.ModifyMessageRequest{
+		AddLabelIds: addIDs, RemoveLabelIds: removeIDs,
+	}).Context(ctx).Do()
+	if err != nil {
+		return fmt.Errorf("updating labels on %s: %w", dstID, err)
+	}
+	return nil
+}
+
 // findByMessageID returns the destination ID of a message with this
 // Message-ID, or "" if there is none.
 func (c *Copier) findByMessageID(ctx context.Context, messageID string) (string, error) {
@@ -126,8 +151,9 @@ func (c *Copier) findByMessageID(ctx context.Context, messageID string) (string,
 }
 
 // mapLabels turns source label IDs into destination label IDs, creating user
-// labels in the destination as needed.
-func (c *Copier) mapLabels(ctx context.Context, srcIDs []string) (ids, names []string, err error) {
+// labels in the destination as needed if create is set (otherwise missing
+// ones are left out).
+func (c *Copier) mapLabels(ctx context.Context, srcIDs []string, create bool) (ids, names []string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.loadLabels(ctx); err != nil {
@@ -145,6 +171,9 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string) (ids, names []s
 		}
 		name := c.Opt.LabelPrefix + l.Name
 		dstID, ok := c.dstByName[name]
+		if !ok && !create {
+			continue
+		}
 		if !ok {
 			created, err := c.Dst.Users.Labels.Create("me", &gmail.Label{
 				Name:                  name,

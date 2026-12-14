@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -81,12 +82,12 @@ func TestFullSyncCopiesEverythingOnce(t *testing.T) {
 		t.Errorf("run %+v", run)
 	}
 
-	// Second run: nothing new to copy.
+	// Second run reads the history: nothing changed, nothing to do.
 	sum, err = e.sy.Run(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Copied != 0 || sum.Already != 30 || len(e.dst.Messages()) != 30 {
+	if !sum.Incremental || sum.Copied != 0 || sum.Listed != 0 || len(e.dst.Messages()) != 30 {
 		t.Fatalf("second run %+v, dest %d", sum, len(e.dst.Messages()))
 	}
 }
@@ -130,12 +131,12 @@ func TestFailuresAreRecordedAndRetried(t *testing.T) {
 	ctx := context.Background()
 	e.seed(10)
 	var imports atomic.Int32
-	e.dst.Fault = func(r *http.Request) (int, string) {
+	e.dst.SetFault(func(r *http.Request) (int, string) {
 		if strings.HasSuffix(r.URL.Path, "/import") && imports.Add(1)%4 == 0 {
 			return http.StatusBadRequest, "invalidArgument"
 		}
 		return 0, ""
-	}
+	})
 	sum, err := e.sy.Run(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +149,7 @@ func TestFailuresAreRecordedAndRetried(t *testing.T) {
 		t.Fatalf("failed items %+v", failed)
 	}
 
-	e.dst.Fault = nil
+	e.dst.SetFault(nil)
 	sum2, err := e.sy.Run(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -163,12 +164,12 @@ func TestGivesUpAfterMaxAttempts(t *testing.T) {
 	ctx := context.Background()
 	e.seed(1)
 	e.sy.Opt.MaxAttempts = 2
-	e.dst.Fault = func(r *http.Request) (int, string) {
+	e.dst.SetFault(func(r *http.Request) (int, string) {
 		if strings.HasSuffix(r.URL.Path, "/import") {
 			return http.StatusBadRequest, "invalidArgument"
 		}
 		return 0, ""
-	}
+	})
 	for i, want := range []Summary{{Failed: 1}, {Failed: 1, GaveUp: 1}, {GaveUp: 1}} {
 		sum, err := e.sy.Run(ctx)
 		if err != nil {
@@ -185,12 +186,12 @@ func TestDailyQuotaStopsCleanly(t *testing.T) {
 	ctx := context.Background()
 	e.seed(10)
 	var imports atomic.Int32
-	e.dst.Fault = func(r *http.Request) (int, string) {
+	e.dst.SetFault(func(r *http.Request) (int, string) {
 		if strings.HasSuffix(r.URL.Path, "/import") && imports.Add(1) > 3 {
 			return http.StatusForbidden, "dailyLimitExceeded"
 		}
 		return 0, ""
-	}
+	})
 	sum, err := e.sy.Run(ctx)
 	if !errors.Is(err, ErrDailyQuota) {
 		t.Fatalf("err %v", err)
@@ -206,7 +207,7 @@ func TestDailyQuotaStopsCleanly(t *testing.T) {
 		t.Errorf("outcome %q", run.Outcome)
 	}
 
-	e.dst.Fault = nil
+	e.dst.SetFault(nil)
 	if _, err := e.sy.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -258,5 +259,231 @@ func TestMessageWithoutMessageIDCopiedOnce(t *testing.T) {
 func TestLabelVersionIsOrderIndependent(t *testing.T) {
 	if LabelVersion([]string{"b", "a"}) != LabelVersion([]string{"a", "b"}) {
 		t.Fatal("order matters")
+	}
+}
+
+// copyOf returns the destination ID recorded for a source message.
+func (e *env) copyOf(t *testing.T, srcID string) string {
+	t.Helper()
+	it, err := e.db.Get(context.Background(), state.Gmail, srcID)
+	if err != nil {
+		t.Fatalf("%s not recorded: %v", srcID, err)
+	}
+	return it.DstID
+}
+
+func (e *env) dstLabelNames(id string) []string {
+	var out []string
+	for _, l := range e.dst.Labels(id) {
+		out = append(out, e.dst.LabelName(l))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestIncrementalCopiesNewMail(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(5)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.Add(fakegmail.Raw("new1@example", "new1"), "INBOX")
+	e.src.Add(fakegmail.Raw("new2@example", "new2"), "INBOX", "UNREAD")
+	e.src.Add(fakegmail.Raw("draft@example", "draft"), "DRAFT")
+	e.src.Add(fakegmail.Raw("spam@example", "spam"), "SPAM")
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sum.Incremental || sum.Copied != 2 || sum.Already != 0 {
+		t.Fatalf("incremental run %+v", sum)
+	}
+	if n := len(e.dst.Messages()); n != 7 {
+		t.Fatalf("dest has %d, want 7", n)
+	}
+	// And a third run has nothing to do.
+	sum, err = e.sy.Run(ctx)
+	if err != nil || sum.Copied != 0 || len(e.dst.Messages()) != 7 {
+		t.Fatalf("third run %+v %v", sum, err)
+	}
+}
+
+func TestIncrementalMirrorsLabelChanges(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	work := e.src.AddLabel("Work")
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", "UNREAD")
+	b := e.src.Add(fakegmail.Raw("b@example", "b"), "INBOX", work)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aDst, bDst := e.copyOf(t, a), e.copyOf(t, b)
+
+	// A label the person adds in the new account must survive.
+	mine := e.dst.AddLabel("Mine")
+	e.dst.SetLabels(aDst, []string{mine}, nil)
+
+	e.src.SetLabels(a, []string{work, "STARRED"}, []string{"UNREAD", "INBOX"}) // read, archived, starred, labelled
+	e.src.SetLabels(b, nil, []string{work})
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Updated != 2 || sum.Copied != 0 {
+		t.Fatalf("run %+v", sum)
+	}
+	if got, want := e.dstLabelNames(aDst), []string{"Mine", "Old/Work", "STARRED"}; !slices.Equal(got, want) {
+		t.Errorf("a labels %v, want %v", got, want)
+	}
+	if got, want := e.dstLabelNames(bDst), []string{"INBOX"}; !slices.Equal(got, want) {
+		t.Errorf("b labels %v, want %v", got, want)
+	}
+	run, _ := e.db.LastRun(ctx, state.Gmail)
+	if run.Counts.Updated != 2 {
+		t.Errorf("run counts %+v", run.Counts)
+	}
+}
+
+func TestDeletionsAreReportedNotMirrored(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX")
+	b := e.src.Add(fakegmail.Raw("b@example", "b"), "INBOX")
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bDst := e.copyOf(t, b)
+	e.src.Delete(a)
+	e.src.SetLabels(b, []string{"TRASH"}, []string{"INBOX"})
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.DeletedAtSource != 2 {
+		t.Fatalf("run %+v", sum)
+	}
+	if n := len(e.dst.Messages()); n != 2 {
+		t.Fatalf("dest has %d, want both kept", n)
+	}
+	// Trash is not mirrored, but leaving the inbox is.
+	if got := e.dstLabelNames(bDst); len(got) != 0 {
+		t.Errorf("b labels %v, want none (archived, not trashed)", got)
+	}
+	ev, _ := e.db.Events(ctx, sum.RunID)
+	kinds := map[string]int{}
+	for _, x := range ev {
+		kinds[x.Kind]++
+	}
+	if kinds[state.EventDeleted] != 2 {
+		t.Errorf("events %+v", ev)
+	}
+}
+
+func TestExpiredHistoryFallsBackToFullListing(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(5)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.Add(fakegmail.Raw("late@example", "late"), "INBOX")
+	e.src.ExpireHistory()
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sum.HistoryExpired || sum.Incremental || sum.Copied != 1 || sum.Already != 5 {
+		t.Fatalf("run %+v", sum)
+	}
+	// The cursor is fresh again, so the next run is incremental.
+	e.src.Add(fakegmail.Raw("later@example", "later"), "INBOX")
+	sum, err = e.sy.Run(ctx)
+	if err != nil || !sum.Incremental || sum.Copied != 1 {
+		t.Fatalf("next run %+v %v", sum, err)
+	}
+	if n := len(e.dst.Messages()); n != 7 {
+		t.Fatalf("dest has %d", n)
+	}
+}
+
+func TestIncrementalRetriesEarlierFailures(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(3)
+	var once atomic.Bool
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/import") && once.CompareAndSwap(false, true) {
+			return http.StatusBadRequest, "invalidArgument"
+		}
+		return 0, ""
+	})
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Failed != 1 {
+		t.Fatalf("first run %+v %v", sum, err)
+	}
+	sum, err = e.sy.Run(ctx)
+	if err != nil || !sum.Incremental || sum.Copied != 1 || sum.Failed != 0 {
+		t.Fatalf("second run %+v %v", sum, err)
+	}
+	if n := len(e.dst.Messages()); n != 3 {
+		t.Fatalf("dest has %d", n)
+	}
+}
+
+func TestInterruptedIncrementalRunRepeatsSafely(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(2)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		e.src.Add(fakegmail.Raw(fmt.Sprintf("n%d@example", i), "n"), "INBOX")
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	e.sy.Progress = func(p Progress) {
+		if p.Copied >= 3 {
+			cancel()
+		}
+	}
+	if _, err := e.sy.Run(cctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v", err)
+	}
+	e.sy.Progress = nil
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.dst.Messages()); n != 22 {
+		t.Fatalf("dest has %d, want 22", n)
+	}
+}
+
+func TestOldSignInWithoutModifyScopeStopsWithAdvice(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", "UNREAD")
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.SetLabels(a, nil, []string{"UNREAD"})
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/modify") {
+			return http.StatusForbidden, "insufficientPermissions"
+		}
+		return 0, ""
+	})
+	if _, err := e.sy.Run(ctx); !errors.Is(err, ErrNeedsSignIn) {
+		t.Fatalf("err %v, want ErrNeedsSignIn", err)
+	}
+	// Nothing is lost: after signing in again the change is applied.
+	e.dst.SetFault(nil)
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Updated != 1 {
+		t.Fatalf("after sign-in %+v %v", sum, err)
 	}
 }

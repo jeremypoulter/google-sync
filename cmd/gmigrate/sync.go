@@ -89,18 +89,31 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 				return
 			}
 			last = time.Now()
-			listing := ""
+			listing, what := "", "messages"
 			if pr.Listing {
 				listing = " (still listing)"
 			}
-			fmt.Fprintf(out, "  %d found%s, %d copied, %d already there, %d failed\n",
-				pr.Listed, listing, pr.Copied, pr.Already, pr.Failed)
+			if pr.Incremental {
+				what = "changed messages"
+			}
+			fmt.Fprintf(out, "  %d %s found%s, %d copied, %d labels updated, %d already there, %d failed\n",
+				pr.Listed, what, listing, pr.Copied, pr.Updated, pr.Already, pr.Failed)
 		},
 	}
 	sum, err := sy.Run(ctx)
 	if sum != nil {
-		fmt.Fprintf(out, "%d messages found: %d copied, %d already there, %d failed (took %s)\n",
-			sum.Listed, sum.Copied, sum.Already, sum.Failed, time.Since(start).Round(time.Second))
+		if sum.HistoryExpired {
+			fmt.Fprintln(out, "Gmail no longer has the change history since the last run, so every message was checked.")
+		}
+		what := "messages"
+		if sum.Incremental {
+			what = "changed messages since the last sync"
+		}
+		fmt.Fprintf(out, "%d %s: %d copied, %d labels updated, %d already there, %d failed (took %s)\n",
+			sum.Listed, what, sum.Copied, sum.Updated, sum.Already, sum.Failed, time.Since(start).Round(time.Second))
+		if sum.DeletedAtSource > 0 {
+			fmt.Fprintf(out, "%d copied messages were deleted or trashed in the old account; they are kept in the new one.\n", sum.DeletedAtSource)
+		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
 			printGaveUp(out, db)
