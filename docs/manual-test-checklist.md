@@ -5,9 +5,9 @@ stage until the gate passes. The reasoning and the seed items (G01, D06 and
 so on) are in [test-plan.md](test-plan.md). Stages marked *M1* or *M2* wait
 for that milestone.
 
-Commands are PowerShell, run from the `dist` folder holding `gmigrate.exe`. PowerShell
-does not search the current folder, so where a command below says `gmigrate`
-type `.\gmigrate.exe` (or add `dist` to `PATH`). Use
+Commands are PowerShell. Build from the repository root (Stage 0), then `cd dist`
+for every other command. PowerShell does not search the current folder, so where
+a command below says `gmigrate` type `.\gmigrate.exe` (or add `dist` to `PATH`). Use
 `--profile test` on every command in stages 1 to 7 so test tokens never mix
 with real ones.
 
@@ -29,8 +29,10 @@ with real ones.
 - [ ] Note the starting counts in TEST-OLD: messages per label (Gmail web,
       label list), files in My Drive, events, contacts. Write them in the
       results log.
-- [ ] Note, for D01, D02, D06: the last-modified time and sharing list in the
-      old account (to prove later that the tool did not change them).
+- [ ] Note, for D01, D02, D06: the sharing list and the last-modified time in the
+      old account. Sharing must come out unchanged. Last-modified is expected to
+      move forward by a few seconds when a file is copied (the temporary share
+      does this), so note it only to confirm no *content* change.
 - [ ] Build: `.\scripts\build.ps1 -ClientFile <path>`; run
       `.\dist\gmigrate.exe version` and record it.
 
@@ -96,7 +98,8 @@ seed email again so it is the most recent and run without `--message`.
   - [ ] Shows "Copied ... server side".
   - [ ] In TEST-NEW: a native Google Doc, owned by TEST-NEW. Comments and
         version history are gone (expected; note it).
-  - [ ] In TEST-OLD: D01's sharing no longer lists TEST-NEW; last-modified unchanged.
+  - [ ] In TEST-OLD: D01's sharing no longer lists TEST-NEW; content unchanged (last-modified may
+        move forward a few seconds, which is expected).
 - [ ] Run again: says "Already copied".
 - [ ] D02 (Sheet): formulas and chart work.
 - [ ] D03 (Slides): images present.
@@ -119,7 +122,8 @@ seed email again so it is the most recent and run without `--message`.
 
 **Gate 2:** every copy matches, duplicates are detected, no temporary
 shares left on source files (shares that existed before, such as D13's, are
-kept), nothing changed in TEST-OLD.
+kept), no content changed in TEST-OLD (last-modified times may move forward a
+few seconds: expected).
 
 ---
 
@@ -214,7 +218,8 @@ the documented warnings.
   - [ ] Email deleted: still present in TEST-NEW; reported.
   - [ ] New Drive file: copied once.
   - [ ] D02 edited in TEST-OLD only: TEST-NEW copy updated (old copy in the trash).
-  - [ ] D02 edited in **both** accounts, then synced: a warning is shown, the
+        **Sync and verify this before the next item.**
+  - [ ] Then edit D02 in **both** accounts and sync again: a warning is shown, the
         TEST-NEW content is left exactly as edited, nothing is overwritten.
   - [ ] A file renamed and another moved to a different folder: mirrored.
   - [ ] A file deleted: still present in TEST-NEW; reported.
