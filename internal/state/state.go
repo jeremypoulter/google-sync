@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -113,6 +114,10 @@ var schema = []string{
 		detail  TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX events_run ON events (run_id);`,
+	`CREATE TABLE meta (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);`,
 }
 
 // Open opens (or creates) the state file in a profile directory.
@@ -299,6 +304,38 @@ func (s *DB) SetCursor(ctx context.Context, service, value string) error {
 		 ON CONFLICT (service) DO UPDATE SET value = excluded.value, updated = excluded.updated`,
 		service, value, s.stamp())
 	return err
+}
+
+// ErrOtherAccounts is returned by BindAccounts when the state file belongs
+// to a different pair of accounts.
+type ErrOtherAccounts struct{ WasOld, WasNew string }
+
+func (e *ErrOtherAccounts) Error() string {
+	return fmt.Sprintf("this profile's sync records are for %s -> %s; use a separate profile (--profile) for other accounts", e.WasOld, e.WasNew)
+}
+
+// BindAccounts ties the state file to one pair of accounts: the first call
+// records them, and later calls with a different pair fail, because the
+// records say what has been copied into that particular new account.
+// Addresses are compared case-insensitively.
+func (s *DB) BindAccounts(ctx context.Context, oldEmail, newEmail string) error {
+	pair := strings.ToLower(oldEmail) + " " + strings.ToLower(newEmail)
+	var cur string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'accounts'`).Scan(&cur)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		_, err = s.db.ExecContext(ctx, `INSERT INTO meta (key, value) VALUES ('accounts', ?)`, pair)
+		return err
+	case err != nil:
+		return err
+	case cur != pair:
+		was := strings.SplitN(cur, " ", 2)
+		if len(was) < 2 {
+			was = append(was, "")
+		}
+		return &ErrOtherAccounts{WasOld: was[0], WasNew: was[1]}
+	}
+	return nil
 }
 
 // ClearCursor forgets a service's cursor, forcing a full listing next run.

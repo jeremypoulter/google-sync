@@ -43,6 +43,7 @@ type Copier struct {
 	Opt      Options
 
 	mu        sync.Mutex
+	idLocks   sync.Map                // Message-ID -> *sync.Mutex
 	srcLabels map[string]*gmail.Label // id -> label
 	dstByName map[string]string       // name -> id
 }
@@ -69,6 +70,13 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 	res := &Result{SourceID: srcID, MessageID: MessageIDHeader(raw), SourceLabels: msg.LabelIds}
 
 	if res.MessageID != "" {
+		// Two source messages can share a Message-ID; hold its lock from the
+		// duplicate check to the import so concurrent copies cannot both
+		// import it.
+		l, _ := c.idLocks.LoadOrStore(res.MessageID, &sync.Mutex{})
+		mu := l.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
 		existing, err := c.findByMessageID(ctx, res.MessageID)
 		if err != nil {
 			return nil, err

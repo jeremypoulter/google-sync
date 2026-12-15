@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/api/gmail/v1"
 
@@ -38,6 +39,9 @@ type Options struct {
 	// left alone and only reported (default 5).
 	MaxAttempts int
 }
+
+// DefaultMaxAttempts is how many runs try a failing message by default.
+const DefaultMaxAttempts = 5
 
 // Progress is a snapshot reported while a run is going.
 type Progress struct {
@@ -82,7 +86,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	}
 	maxAttempts := s.Opt.MaxAttempts
 	if maxAttempts <= 0 {
-		maxAttempts = 5
+		maxAttempts = DefaultMaxAttempts
 	}
 	runID, err := s.DB.StartRun(ctx, state.Gmail)
 	if err != nil {
@@ -218,7 +222,9 @@ func (w *worker) one(ctx context.Context, id string) error {
 		w.s.report(w, true, false)
 		return nil
 	case it.Status == state.StatusFailed && it.Attempts >= w.maxAttempts:
-		return nil // given up on; counted in Summary.GaveUp
+		// Given up on (counted in Summary.GaveUp); list it in this run too.
+		return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventFailed, SrcID: id,
+			Detail: "no longer retried after " + strconv.Itoa(it.Attempts) + " attempts: " + it.LastError})
 	}
 
 	res, err := w.cp.Copy(ctx, id)
@@ -235,7 +241,11 @@ func (w *worker) one(ctx context.Context, id string) error {
 		w.failed.Add(1)
 		return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventFailed, SrcID: id, Detail: err.Error()})
 	}
-	if err := db.Put(ctx, state.Item{
+	// The copy exists now, so record it even if the run is being stopped:
+	// a message without a Message-ID would otherwise be imported again.
+	rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer stop()
+	if err := db.Put(rctx, state.Item{
 		Service: state.Gmail, SrcID: id, DstID: res.DestID,
 		SrcVersion: LabelVersion(res.SourceLabels), Status: state.StatusDone,
 	}); err != nil {
@@ -248,7 +258,7 @@ func (w *worker) one(ctx context.Context, id string) error {
 	} else {
 		w.copied.Add(1)
 	}
-	if err := db.AddEvent(ctx, w.runID, ev); err != nil {
+	if err := db.AddEvent(rctx, w.runID, ev); err != nil {
 		return err
 	}
 	w.s.report(w, true, false)

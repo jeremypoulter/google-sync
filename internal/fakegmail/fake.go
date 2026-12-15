@@ -210,8 +210,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 		if !spamTrash && (slices.Contains(m.Labels, "SPAM") || slices.Contains(m.Labels, "TRASH")) {
 			continue
 		}
-		if slices.Contains(m.Labels, "DRAFT") || slices.Contains(m.Labels, "CHAT") {
-			continue // the engine always asks for -in:chats -in:drafts
+		if strings.Contains(q.Get("q"), "-in:drafts") && slices.Contains(m.Labels, "DRAFT") {
+			continue
+		}
+		if strings.Contains(q.Get("q"), "-in:chats") && slices.Contains(m.Labels, "CHAT") {
+			continue
 		}
 		if want != "" && strings.Trim(messageID(m.Raw), "<>") != want {
 			continue

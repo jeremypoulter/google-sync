@@ -61,6 +61,17 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	defer func() { _ = db.Close() }()
+	if err := db.BindAccounts(ctx, accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew)); err != nil {
+		return err
+	}
+	if p.GmailLabelPrefix == nil {
+		// Fix the prefix before anything is copied with it, so even a crash
+		// mid-run cannot leave labels under two prefixes.
+		p.GmailLabelPrefix = &labelPrefix
+		if err := p.Save(); err != nil {
+			return err
+		}
+	}
 
 	fmt.Fprintf(out, "Syncing Gmail: %s -> %s\n", accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew))
 	start := time.Now()
@@ -87,18 +98,12 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		},
 	}
 	sum, err := sy.Run(ctx)
-	if p.GmailLabelPrefix == nil && sum != nil && sum.Listed > 0 {
-		// Remember the prefix once anything may have been copied with it.
-		p.GmailLabelPrefix = &labelPrefix
-		if serr := p.Save(); serr != nil && err == nil {
-			err = serr
-		}
-	}
 	if sum != nil {
 		fmt.Fprintf(out, "%d messages found: %d copied, %d already there, %d failed (took %s)\n",
 			sum.Listed, sum.Copied, sum.Already, sum.Failed, time.Since(start).Round(time.Second))
 		if sum.GaveUp > 0 {
-			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried; see the run report.\n", sum.GaveUp)
+			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
+			printGaveUp(out, db)
 		}
 	}
 	switch {
@@ -118,4 +123,19 @@ func accountEmail(p *profile.Profile, r config.Role) string {
 		return a.Email
 	}
 	return "(not signed in)"
+}
+
+// printGaveUp lists messages that are no longer retried, with their last
+// error, so they can be found and copied by hand.
+func printGaveUp(out io.Writer, db *state.DB) {
+	failed, err := db.Failed(context.Background(), state.Gmail, 0)
+	if err != nil {
+		fmt.Fprintf(out, "  (could not list them: %v)\n", err)
+		return
+	}
+	for _, it := range failed {
+		if it.Attempts >= gmailsync.DefaultMaxAttempts {
+			fmt.Fprintf(out, "  message %s: %s\n", it.SrcID, it.LastError)
+		}
+	}
 }

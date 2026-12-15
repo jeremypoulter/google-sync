@@ -27,7 +27,8 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
   not imported again. That also covers mail sent between the two accounts,
   which is fine (decided 2026-12-14).
 - A message that fails is recorded and retried on the next run, up to five
-  runs; after that it is only listed in the run's report.
+  runs; after that it is no longer retried, and the end of each run lists
+  those messages with their last error.
 - If Google's daily limit is reached, the run stops cleanly and says so. Run
   it again the next day.
 
@@ -36,4 +37,10 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 `state.db` in the profile folder (`%LOCALAPPDATA%\GMigrate\profiles\<profile>\`)
 records every copied item, where each sync got to, and what each run did. It
 is not the only record: if it is deleted, the next run checks the new account
-for each message's `Message-ID` and copies nothing twice, it is just slower.
+for each message's `Message-ID` and does not copy those again, it is just
+slower. The rare message with no `Message-ID` header can only be matched
+through `state.db`, so after losing it such messages are imported again.
+
+The state file belongs to one pair of accounts. A sync refuses to run if
+the profile is now signed in to a different old or new account; use a
+separate `--profile` for that.
