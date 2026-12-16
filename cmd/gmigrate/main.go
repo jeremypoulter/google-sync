@@ -28,13 +28,16 @@ const usage = `gmigrate - copy Google Workspace data to a personal Google accoun
 Usage:
   gmigrate <command> [flags]
 
-Commands (M0 spike):
+Commands:
   signin old|new     Sign in to the old Workspace account or the new account
+  sync gmail         Copy the whole mailbox; run again to copy what is new
+  status             Show signed-in accounts and which M0 checks have passed
+  version            Print the version
+
+M0 spike checks:
   spike gmail        Copy one email from the old account to the new one
   spike drive        Copy one Google Doc from the old account to the new one
   token-check        Refresh both tokens and record their age (pass at 8+ days)
-  status             Show signed-in accounts and which M0 checks have passed
-  version            Print the version
 
 Common flags (any command):
   --profile NAME     Profile to use (default "default"); one per person
@@ -89,6 +92,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = cmdSpikeDrive(ctx, args[2:], stdout)
 		default:
 			err = usageError("unknown spike target %q: use gmail or drive", args[1])
+		}
+	case "sync":
+		if len(args) < 2 {
+			err = usageError("sync needs a service: gmail")
+			break
+		}
+		switch args[1] {
+		case "gmail":
+			err = cmdSyncGmail(ctx, args[2:], stdout)
+		default:
+			err = usageError("unknown sync service %q: use gmail", args[1])
 		}
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)

@@ -60,6 +60,9 @@ type Data struct {
 	// PendingUnshares are temporary Drive shares that could not be removed;
 	// they are retried before the next Drive copy.
 	PendingUnshares []PendingUnshare `json:"pending_unshares,omitempty"`
+	// GmailLabelPrefix is the label prefix chosen on the first Gmail sync.
+	// It is kept so later runs put labels in the same place.
+	GmailLabelPrefix *string `json:"gmail_label_prefix,omitempty"`
 }
 
 // PendingUnshare identifies a temporary share on a source Drive file.

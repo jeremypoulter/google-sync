@@ -1,0 +1,284 @@
+// Package fakegmail is an in-memory Gmail API server for tests: enough of
+// messages, labels, import, profile and history for the sync engine, with
+// hooks to inject errors. It is stateful, so a test can run a sync, change
+// the mailbox and run again.
+package fakegmail
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/mail"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/api/gmail/v1"
+	"google.golang.org/api/option"
+)
+
+// Message is one stored message.
+type Message struct {
+	ID     string
+	Raw    []byte
+	Labels []string
+}
+
+// Server is a fake mailbox.
+type Server struct {
+	mu       sync.Mutex
+	msgs     map[string]*Message
+	order    []string // insertion order; listed newest first
+	labels   map[string]*gmail.Label
+	nextID   int
+	history  uint64
+	Imported []string // IDs created by messages.import, in order
+
+	// Fault, if set, is asked before each request; a non-zero status makes
+	// the server answer with that status and reason instead.
+	Fault func(r *http.Request) (status int, reason string)
+	// PageSize caps list pages (default: maxResults from the request).
+	PageSize int
+}
+
+// New starts a fake server and returns it with a client service for it.
+func New(t testing.TB) (*Server, *gmail.Service) {
+	t.Helper()
+	s := &Server{
+		msgs:    map[string]*Message{},
+		labels:  map[string]*gmail.Label{},
+		history: 1000,
+	}
+	for _, id := range []string{"INBOX", "SENT", "STARRED", "IMPORTANT", "UNREAD", "TRASH", "SPAM", "DRAFT", "CHAT"} {
+		s.labels[id] = &gmail.Label{Id: id, Name: id, Type: "system"}
+	}
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	svc, err := gmail.NewService(context.Background(), option.WithHTTPClient(srv.Client()), option.WithEndpoint(srv.URL+"/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, svc
+}
+
+// Raw builds a minimal RFC 822 message. An empty messageID leaves the
+// header out.
+func Raw(messageID, subject string) []byte {
+	var b strings.Builder
+	if messageID != "" {
+		fmt.Fprintf(&b, "Message-ID: <%s>\r\n", messageID)
+	}
+	fmt.Fprintf(&b, "From: a@family.example\r\nTo: b@example.com\r\nSubject: %s\r\nDate: Mon, 2 Jan 2023 10:00:00 +0000\r\n\r\nbody of %s\r\n", subject, subject)
+	return []byte(b.String())
+}
+
+// Add stores a message and returns its ID.
+func (s *Server) Add(raw []byte, labels ...string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.add(raw, labels)
+}
+
+func (s *Server) add(raw []byte, labels []string) string {
+	s.nextID++
+	id := fmt.Sprintf("m%04d", s.nextID)
+	s.msgs[id] = &Message{ID: id, Raw: raw, Labels: slices.Clone(labels)}
+	s.order = append(s.order, id)
+	s.history++
+	return id
+}
+
+// AddLabel creates a user label and returns its ID.
+func (s *Server) AddLabel(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addLabel(name)
+}
+
+func (s *Server) addLabel(name string) string {
+	id := fmt.Sprintf("Label_%d", len(s.labels)+1)
+	s.labels[id] = &gmail.Label{Id: id, Name: name, Type: "user"}
+	return id
+}
+
+// Messages returns a copy of every stored message, oldest first.
+func (s *Server) Messages() []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Message, 0, len(s.order))
+	for _, id := range s.order {
+		if m, ok := s.msgs[id]; ok {
+			out = append(out, *m)
+		}
+	}
+	return out
+}
+
+// LabelName returns a label's name, or "".
+func (s *Server) LabelName(id string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.labels[id]; ok {
+		return l.Name
+	}
+	return ""
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func apiError(w http.ResponseWriter, code int, reason string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+		"code": code, "message": reason, "errors": []map[string]string{{"reason": reason}},
+	}})
+}
+
+const prefix = "/gmail/v1/users/me/"
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.Fault != nil {
+		if code, reason := s.Fault(r); code != 0 {
+			apiError(w, code, reason)
+			return
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := r.URL.Path
+	switch {
+	case r.Method == http.MethodGet && path == prefix+"profile":
+		writeJSON(w, map[string]any{"emailAddress": "me@example.com", "historyId": strconv.FormatUint(s.history, 10)})
+	case r.Method == http.MethodGet && path == prefix+"labels":
+		var ls []*gmail.Label
+		for _, l := range s.labels {
+			ls = append(ls, l)
+		}
+		writeJSON(w, map[string]any{"labels": ls})
+	case r.Method == http.MethodPost && path == prefix+"labels":
+		var l gmail.Label
+		_ = json.NewDecoder(r.Body).Decode(&l)
+		for _, x := range s.labels {
+			if x.Name == l.Name {
+				apiError(w, http.StatusConflict, "duplicate")
+				return
+			}
+		}
+		id := s.addLabel(l.Name)
+		writeJSON(w, s.labels[id])
+	case r.Method == http.MethodGet && path == prefix+"messages":
+		s.list(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, prefix+"messages/"):
+		m, ok := s.msgs[strings.TrimPrefix(path, prefix+"messages/")]
+		if !ok {
+			apiError(w, http.StatusNotFound, "notFound")
+			return
+		}
+		writeJSON(w, map[string]any{"id": m.ID, "labelIds": m.Labels, "raw": base64.URLEncoding.EncodeToString(m.Raw)})
+	case r.Method == http.MethodPost && path == "/upload"+prefix+"messages/import":
+		s.importMsg(w, r)
+	default:
+		apiError(w, http.StatusNotFound, "no fake for "+r.Method+" "+path)
+	}
+}
+
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	spamTrash := q.Get("includeSpamTrash") == "true"
+	var want string
+	if v, ok := strings.CutPrefix(q.Get("q"), "rfc822msgid:"); ok {
+		want = v
+	}
+	var ids []string
+	for i := len(s.order) - 1; i >= 0; i-- {
+		m, ok := s.msgs[s.order[i]]
+		if !ok {
+			continue
+		}
+		if !spamTrash && (slices.Contains(m.Labels, "SPAM") || slices.Contains(m.Labels, "TRASH")) {
+			continue
+		}
+		if strings.Contains(q.Get("q"), "-in:drafts") && slices.Contains(m.Labels, "DRAFT") {
+			continue
+		}
+		if strings.Contains(q.Get("q"), "-in:chats") && slices.Contains(m.Labels, "CHAT") {
+			continue
+		}
+		if want != "" && strings.Trim(messageID(m.Raw), "<>") != want {
+			continue
+		}
+		ids = append(ids, m.ID)
+	}
+	size, _ := strconv.Atoi(q.Get("maxResults"))
+	if size <= 0 {
+		size = 100
+	}
+	if s.PageSize > 0 && s.PageSize < size {
+		size = s.PageSize
+	}
+	start, _ := strconv.Atoi(q.Get("pageToken"))
+	end := min(start+size, len(ids))
+	out := map[string]any{}
+	var page []map[string]string
+	for _, id := range ids[start:end] {
+		page = append(page, map[string]string{"id": id})
+	}
+	if len(page) > 0 {
+		out["messages"] = page
+	}
+	if end < len(ids) {
+		out["nextPageToken"] = strconv.Itoa(end)
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) importMsg(w http.ResponseWriter, r *http.Request) {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "badContentType")
+		return
+	}
+	mr := multipart.NewReader(r.Body, params["boundary"])
+	meta, err := mr.NextPart()
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "noMetadata")
+		return
+	}
+	var m gmail.Message
+	_ = json.NewDecoder(meta).Decode(&m)
+	body, err := mr.NextPart()
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "noBody")
+		return
+	}
+	raw, _ := io.ReadAll(body)
+	for _, l := range m.LabelIds {
+		if _, ok := s.labels[l]; !ok {
+			apiError(w, http.StatusBadRequest, "invalidLabel "+l)
+			return
+		}
+	}
+	id := s.add(raw, m.LabelIds)
+	s.Imported = append(s.Imported, id)
+	writeJSON(w, map[string]string{"id": id})
+}
+
+func messageID(raw []byte) string {
+	m, err := mail.ReadMessage(strings.NewReader(string(raw)))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(m.Header.Get("Message-Id"))
+}

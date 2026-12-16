@@ -8,10 +8,9 @@ personal account, and it copies their data across. It is one way (old to
 new), never deletes anything in the new account, and can be re-run any number
 of times to pick up only what changed.
 
-> **Status: milestone M0 (spike).** This build is headless and only proves the
-> design: sign-in to both accounts, copying one email, copying one Google Doc,
-> and refresh tokens surviving 8+ days. See [docs/m0-spike.md](docs/m0-spike.md).
-> The wizard GUI and full sync engine arrive in M1.
+> **Status: milestone M1 in progress.** Headless only so far: the M0 spike
+> commands ([docs/m0-spike.md](docs/m0-spike.md)) and `gmigrate sync gmail`
+> ([docs/sync.md](docs/sync.md)). Drive sync and the wizard GUI follow in M1.
 
 ## What it will cover
 

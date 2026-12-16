@@ -202,3 +202,19 @@ func TestRefusesNewerSchema(t *testing.T) {
 		t.Fatal("want error opening a newer schema")
 	}
 }
+
+func TestBindAccounts(t *testing.T) {
+	ctx := context.Background()
+	db, _ := open(t)
+	if err := db.BindAccounts(ctx, "Old@Family.example", "new@gmail.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BindAccounts(ctx, "old@family.example", "NEW@gmail.com"); err != nil {
+		t.Fatalf("same pair, other case: %v", err)
+	}
+	err := db.BindAccounts(ctx, "old@family.example", "other@gmail.com")
+	var other *ErrOtherAccounts
+	if !errors.As(err, &other) || other.WasNew != "new@gmail.com" {
+		t.Fatalf("err %v", err)
+	}
+}

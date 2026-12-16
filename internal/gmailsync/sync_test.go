@@ -1,0 +1,262 @@
+package gmailsync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jeremypoulter/google-sync/internal/fakegmail"
+	"github.com/jeremypoulter/google-sync/internal/state"
+)
+
+type env struct {
+	src, dst *fakegmail.Server
+	db       *state.DB
+	sy       *Syncer
+}
+
+func setup(t *testing.T) *env {
+	t.Helper()
+	src, srcSvc := fakegmail.New(t)
+	dst, dstSvc := fakegmail.New(t)
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	src.PageSize = 7 // force several list pages
+	return &env{src: src, dst: dst, db: db,
+		sy: &Syncer{Src: srcSvc, Dst: dstSvc, DB: db, Opt: Options{Workers: 3, LabelPrefix: "Old/"}}}
+}
+
+func (e *env) seed(n int) {
+	receipts := e.src.AddLabel("Receipts")
+	for i := range n {
+		labels := []string{"INBOX"}
+		if i%3 == 0 {
+			labels = append(labels, receipts)
+		}
+		e.src.Add(fakegmail.Raw(fmt.Sprintf("msg%d@example", i), fmt.Sprintf("S%d", i)), labels...)
+	}
+}
+
+func TestFullSyncCopiesEverythingOnce(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(30)
+	e.src.Add(fakegmail.Raw("spam@example", "spam"), "SPAM")
+	e.src.Add(fakegmail.Raw("draft@example", "draft"), "DRAFT")
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Listed != 30 || sum.Copied != 30 || sum.Already != 0 || sum.Failed != 0 {
+		t.Fatalf("first run %+v", sum)
+	}
+	msgs := e.dst.Messages()
+	if len(msgs) != 30 {
+		t.Fatalf("destination has %d messages", len(msgs))
+	}
+	withLabel := 0
+	for _, m := range msgs {
+		for _, l := range m.Labels {
+			if e.dst.LabelName(l) == "Old/Receipts" {
+				withLabel++
+			}
+		}
+	}
+	if withLabel != 10 {
+		t.Errorf("%d messages carry Old/Receipts, want 10", withLabel)
+	}
+	if c, err := e.db.Cursor(ctx, state.Gmail); err != nil || c == "" {
+		t.Errorf("cursor not saved: %q %v", c, err)
+	}
+	run, _ := e.db.LastRun(ctx, state.Gmail)
+	if run.Outcome != state.OutcomeCompleted || run.Counts.Copied != 30 {
+		t.Errorf("run %+v", run)
+	}
+
+	// Second run: nothing new to copy.
+	sum, err = e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Copied != 0 || sum.Already != 30 || len(e.dst.Messages()) != 30 {
+		t.Fatalf("second run %+v, dest %d", sum, len(e.dst.Messages()))
+	}
+}
+
+func TestIncludeSpamTrash(t *testing.T) {
+	e := setup(t)
+	e.seed(2)
+	e.src.Add(fakegmail.Raw("spam@example", "spam"), "SPAM")
+	e.sy.Opt.IncludeSpamTrash = true
+	sum, err := e.sy.Run(context.Background())
+	if err != nil || sum.Copied != 3 {
+		t.Fatalf("%+v %v", sum, err)
+	}
+}
+
+func TestLostStateDoesNotDuplicate(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(10)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh state file, as if the profile's state.db were deleted.
+	db2, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	e.sy.DB = db2
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Copied != 0 || sum.Already != 10 || len(e.dst.Messages()) != 10 {
+		t.Fatalf("after state loss %+v, dest %d", sum, len(e.dst.Messages()))
+	}
+}
+
+func TestFailuresAreRecordedAndRetried(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(10)
+	var imports atomic.Int32
+	e.dst.Fault = func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/import") && imports.Add(1)%4 == 0 {
+			return http.StatusBadRequest, "invalidArgument"
+		}
+		return 0, ""
+	}
+	sum, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Failed == 0 || sum.Copied+sum.Failed != 10 {
+		t.Fatalf("first run %+v", sum)
+	}
+	failed, _ := e.db.Failed(ctx, state.Gmail, 0)
+	if len(failed) != sum.Failed || failed[0].LastError == "" {
+		t.Fatalf("failed items %+v", failed)
+	}
+
+	e.dst.Fault = nil
+	sum2, err := e.sy.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum2.Copied != sum.Failed || sum2.Failed != 0 || len(e.dst.Messages()) != 10 {
+		t.Fatalf("retry run %+v, dest %d", sum2, len(e.dst.Messages()))
+	}
+}
+
+func TestGivesUpAfterMaxAttempts(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(1)
+	e.sy.Opt.MaxAttempts = 2
+	e.dst.Fault = func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/import") {
+			return http.StatusBadRequest, "invalidArgument"
+		}
+		return 0, ""
+	}
+	for i, want := range []Summary{{Failed: 1}, {Failed: 1, GaveUp: 1}, {GaveUp: 1}} {
+		sum, err := e.sy.Run(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Failed != want.Failed || sum.GaveUp != want.GaveUp {
+			t.Fatalf("run %d: %+v, want failed %d gaveUp %d", i+1, sum, want.Failed, want.GaveUp)
+		}
+	}
+}
+
+func TestDailyQuotaStopsCleanly(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(10)
+	var imports atomic.Int32
+	e.dst.Fault = func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/import") && imports.Add(1) > 3 {
+			return http.StatusForbidden, "dailyLimitExceeded"
+		}
+		return 0, ""
+	}
+	sum, err := e.sy.Run(ctx)
+	if !errors.Is(err, ErrDailyQuota) {
+		t.Fatalf("err %v", err)
+	}
+	if sum.Failed != 0 {
+		t.Errorf("quota stop should not mark items failed: %+v", sum)
+	}
+	if _, err := e.db.Cursor(ctx, state.Gmail); !errors.Is(err, state.ErrNotFound) {
+		t.Error("cursor must not be saved after an incomplete run")
+	}
+	run, _ := e.db.LastRun(ctx, state.Gmail)
+	if run.Outcome != state.OutcomeInterrupted {
+		t.Errorf("outcome %q", run.Outcome)
+	}
+
+	e.dst.Fault = nil
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.dst.Messages()); n != 10 {
+		t.Fatalf("after resume dest has %d", n)
+	}
+}
+
+func TestCancelThenResume(t *testing.T) {
+	e := setup(t)
+	e.seed(40)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.sy.Progress = func(p Progress) {
+		if p.Copied >= 5 {
+			cancel()
+		}
+	}
+	_, err := e.sy.Run(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v", err)
+	}
+	run, _ := e.db.LastRun(context.Background(), state.Gmail)
+	if run.Outcome != state.OutcomeInterrupted {
+		t.Errorf("outcome %q", run.Outcome)
+	}
+	e.sy.Progress = nil
+	if _, err := e.sy.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.dst.Messages()); n != 40 {
+		t.Fatalf("dest has %d, want 40 with no duplicates", n)
+	}
+}
+
+func TestMessageWithoutMessageIDCopiedOnce(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.src.Add(fakegmail.Raw("", "no id"), "INBOX")
+	for range 2 {
+		if _, err := e.sy.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(e.dst.Messages()); n != 1 {
+		t.Fatalf("dest has %d", n)
+	}
+}
+
+func TestLabelVersionIsOrderIndependent(t *testing.T) {
+	if LabelVersion([]string{"b", "a"}) != LabelVersion([]string{"a", "b"}) {
+		t.Fatal("order matters")
+	}
+}
