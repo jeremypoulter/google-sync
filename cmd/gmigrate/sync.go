@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,7 +62,17 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	defer func() { _ = db.Close() }()
-	if err := db.BindAccounts(ctx, accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew)); err != nil {
+	// Bind the state to the mailboxes the saved sign-ins actually reach,
+	// not only to the addresses recorded in the profile.
+	oldEmail, err := signedInAs(ctx, src, config.RoleOld, accountEmail(p, config.RoleOld))
+	if err != nil {
+		return err
+	}
+	newEmail, err := signedInAs(ctx, dst, config.RoleNew, accountEmail(p, config.RoleNew))
+	if err != nil {
+		return err
+	}
+	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
 		return err
 	}
 	if p.GmailLabelPrefix == nil {
@@ -136,6 +147,19 @@ func accountEmail(p *profile.Profile, r config.Role) string {
 		return a.Email
 	}
 	return "(not signed in)"
+}
+
+// signedInAs asks Gmail which mailbox a sign-in reaches and checks that it
+// is the one the profile recorded.
+func signedInAs(ctx context.Context, svc *gmail.Service, r config.Role, saved string) (string, error) {
+	prof, err := svc.Users.GetProfile("me").Context(ctx).Do()
+	if err != nil {
+		return "", fmt.Errorf("checking the %s account's sign-in: %w", r, err)
+	}
+	if !strings.EqualFold(prof.EmailAddress, saved) {
+		return "", fmt.Errorf("the saved sign-in for the %s account reaches %s, but the profile records %s; run \"gmigrate signin %s\" again", r, prof.EmailAddress, saved, r)
+	}
+	return prof.EmailAddress, nil
 }
 
 // printGaveUp lists messages that are no longer retried, with their last
