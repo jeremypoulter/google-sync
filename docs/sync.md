@@ -35,7 +35,9 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
   - messages deleted, or moved to Trash or Spam, in the old account are
     **kept** in the new one and listed in the run's report.
   Gmail keeps that history for about a week. If more time has passed, the run
-  says so and checks every message instead, which copies nothing twice.
+  says so and checks every message instead, which copies nothing twice and
+  brings the labels of earlier copies up to date. The same full check runs
+  once when `--include-spam-trash` is first turned on.
 - A message that fails is recorded and retried on the next run, up to five
   runs; after that it is no longer retried, and the end of each run lists
   those messages with their last error.

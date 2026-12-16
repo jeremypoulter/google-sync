@@ -487,3 +487,139 @@ func TestOldSignInWithoutModifyScopeStopsWithAdvice(t *testing.T) {
 		t.Fatalf("after sign-in %+v %v", sum, err)
 	}
 }
+
+func TestLabelDeletedAtSourceIsRemovedFromCopy(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	work := e.src.AddLabel("Work")
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", work)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aDst := e.copyOf(t, a)
+	e.src.DeleteLabel(work)
+	e.src.SetLabels(a, []string{"STARRED"}, nil)
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Updated != 1 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+	if got, want := e.dstLabelNames(aDst), []string{"INBOX", "STARRED"}; !slices.Equal(got, want) {
+		t.Errorf("labels %v, want %v", got, want)
+	}
+}
+
+func TestIncludingSpamTrashLaterFindsExistingMessages(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(3)
+	e.src.Add(fakegmail.Raw("spam@example", "spam"), "SPAM")
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Copied != 3 {
+		t.Fatalf("first run %+v %v", sum, err)
+	}
+	e.sy.Opt.IncludeSpamTrash = true
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Incremental || sum.Copied != 1 {
+		t.Fatalf("widened run %+v %v", sum, err)
+	}
+	// The selection is remembered, so the next run is incremental again.
+	sum, err = e.sy.Run(ctx)
+	if err != nil || !sum.Incremental || sum.Copied != 0 {
+		t.Fatalf("next run %+v %v", sum, err)
+	}
+}
+
+func TestExpiredHistoryStillMirrorsLabelChanges(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", "UNREAD")
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aDst := e.copyOf(t, a)
+	e.src.SetLabels(a, nil, []string{"UNREAD"})
+	e.src.ExpireHistory()
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil || !sum.HistoryExpired || sum.Updated != 1 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+	if got, want := e.dstLabelNames(aDst), []string{"INBOX"}; !slices.Equal(got, want) {
+		t.Errorf("labels %v, want %v", got, want)
+	}
+}
+
+func TestFailedLabelUpdateIsRetriedOnTheCopy(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.src.Add(fakegmail.Raw("", "no message id"), "INBOX", "UNREAD")
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aDst := e.copyOf(t, a)
+	e.src.SetLabels(a, nil, []string{"UNREAD"})
+	var once atomic.Bool
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/modify") && once.CompareAndSwap(false, true) {
+			return http.StatusBadRequest, "invalidArgument"
+		}
+		return 0, ""
+	})
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Failed != 1 {
+		t.Fatalf("failing run %+v %v", sum, err)
+	}
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Updated != 1 || sum.Copied != 0 {
+		t.Fatalf("retry run %+v %v", sum, err)
+	}
+	if n := len(e.dst.Messages()); n != 1 {
+		t.Fatalf("dest has %d messages", n)
+	}
+	if got, want := e.dstLabelNames(aDst), []string{"INBOX"}; !slices.Equal(got, want) {
+		t.Errorf("labels %v, want %v", got, want)
+	}
+	if it, err := e.db.Get(ctx, state.Gmail, a); err != nil || it.Status != state.StatusDone {
+		t.Errorf("item %+v %v", it, err)
+	}
+}
+
+func TestNewDraftWithSparseHistoryIsNotCopied(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(2)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.SparseHistory = true
+	e.src.Add(fakegmail.Raw("draft@example", "draft"), "DRAFT")
+	e.src.Add(fakegmail.Raw("new@example", "new"), "INBOX")
+	sum, err := e.sy.Run(ctx)
+	if err != nil || !sum.Incremental || sum.Copied != 1 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+	if n := len(e.dst.Messages()); n != 3 {
+		t.Fatalf("dest has %d messages", n)
+	}
+}
+
+func TestQuotaWhileReadingHistoryIsAnInterruption(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.seed(2)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/history") {
+			return http.StatusForbidden, "dailyLimitExceeded"
+		}
+		return 0, ""
+	})
+	if _, err := e.sy.Run(ctx); !errors.Is(err, ErrDailyQuota) {
+		t.Fatalf("err %v", err)
+	}
+	run, _ := e.db.LastRun(ctx, state.Gmail)
+	if run.Outcome != state.OutcomeInterrupted {
+		t.Errorf("outcome %q", run.Outcome)
+	}
+}

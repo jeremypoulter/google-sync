@@ -30,6 +30,9 @@ const FileName = "state.db"
 const (
 	Gmail = "gmail"
 	Drive = "drive"
+	// GmailLabel maps old-account label IDs (SrcID) to new-account label
+	// IDs (DstID).
+	GmailLabel = "gmail-label"
 )
 
 // Status of one item.

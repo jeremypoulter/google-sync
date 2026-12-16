@@ -50,6 +50,10 @@ type Server struct {
 	fault func(r *http.Request) (status int, reason string)
 	// PageSize caps list pages (default: maxResults from the request).
 	PageSize int
+	// SparseHistory leaves labels out of messageAdded history records, as
+	// Gmail may.
+	SparseHistory bool
+	labelSeq      int
 }
 
 // New starts a fake server and returns it with a client service for it.
@@ -104,9 +108,11 @@ func (s *Server) add(raw []byte, labels []string) string {
 	id := fmt.Sprintf("m%04d", s.nextID)
 	s.msgs[id] = &Message{ID: id, Raw: raw, Labels: slices.Clone(labels)}
 	s.order = append(s.order, id)
-	s.record(&gmail.History{MessagesAdded: []*gmail.HistoryMessageAdded{{
-		Message: &gmail.Message{Id: id, LabelIds: slices.Clone(labels)},
-	}}})
+	ref := &gmail.Message{Id: id, LabelIds: slices.Clone(labels)}
+	if s.SparseHistory {
+		ref.LabelIds = nil
+	}
+	s.record(&gmail.History{MessagesAdded: []*gmail.HistoryMessageAdded{{Message: ref}}})
 	return id
 }
 
@@ -185,9 +191,20 @@ func (s *Server) AddLabel(name string) string {
 }
 
 func (s *Server) addLabel(name string) string {
-	id := fmt.Sprintf("Label_%d", len(s.labels)+1)
+	s.labelSeq++
+	id := fmt.Sprintf("Label_%d", s.labelSeq)
 	s.labels[id] = &gmail.Label{Id: id, Name: name, Type: "user"}
 	return id
+}
+
+// DeleteLabel deletes a user label and takes it off every message.
+func (s *Server) DeleteLabel(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.labels, id)
+	for _, mid := range s.order {
+		s.modify(mid, nil, []string{id})
+	}
 }
 
 // Messages returns a copy of every stored message, oldest first.

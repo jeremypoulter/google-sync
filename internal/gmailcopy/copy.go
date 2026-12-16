@@ -25,6 +25,14 @@ type Options struct {
 	LabelPrefix string
 }
 
+// LabelStore remembers which new-account label each old-account user label
+// was copied to, so that a label later deleted in the old account can still
+// be removed from copies.
+type LabelStore interface {
+	LabelDest(ctx context.Context, srcLabelID string) (dstLabelID string, ok bool, err error)
+	SetLabelDest(ctx context.Context, srcLabelID, dstLabelID string) error
+}
+
 // Result reports what happened to one message.
 type Result struct {
 	SourceID  string
@@ -46,6 +54,11 @@ type Copier struct {
 	idLocks   sync.Map                // Message-ID -> *sync.Mutex
 	srcLabels map[string]*gmail.Label // id -> label
 	dstByName map[string]string       // name -> id
+	dstIDs    map[string]bool         // destination label IDs that exist
+	stored    map[string]string       // source label id -> dest id saved in Labels
+
+	// Labels, if set, keeps the label mapping between runs.
+	Labels LabelStore
 }
 
 // systemLabels exist with the same IDs in every mailbox and can be set on
@@ -166,6 +179,19 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string, create bool) (i
 			continue
 		}
 		l, ok := c.srcLabels[id]
+		if !ok && !create && c.Labels != nil {
+			// Deleted in the old account since it was copied: use the
+			// remembered mapping so it can still be removed.
+			dstID, found, err := c.Labels.LabelDest(ctx, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			if found && c.dstIDs[dstID] {
+				ids = append(ids, dstID)
+				names = append(names, dstID)
+			}
+			continue
+		}
 		if !ok || l.Type == "system" {
 			continue // DRAFT, CHAT, or an unknown system label
 		}
@@ -185,6 +211,13 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string, create bool) (i
 			}
 			dstID = created.Id
 			c.dstByName[name] = dstID
+			c.dstIDs[dstID] = true
+		}
+		if c.Labels != nil && c.stored[id] != dstID {
+			if err := c.Labels.SetLabelDest(ctx, id, dstID); err != nil {
+				return nil, nil, err
+			}
+			c.stored[id] = dstID
 		}
 		ids = append(ids, dstID)
 		names = append(names, name)
@@ -208,9 +241,10 @@ func (c *Copier) loadLabels(ctx context.Context) error {
 	for _, l := range src.Labels {
 		c.srcLabels[l.Id] = l
 	}
-	c.dstByName = map[string]string{}
+	c.dstByName, c.dstIDs, c.stored = map[string]string{}, map[string]bool{}, map[string]string{}
 	for _, l := range dst.Labels {
 		c.dstByName[l.Name] = l.Id
+		c.dstIDs[l.Id] = true
 	}
 	return nil
 }

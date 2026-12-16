@@ -127,7 +127,8 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	}
 	sum := &Summary{RunID: runID}
 	outcome := state.OutcomeFailed
-	cp := &gmailcopy.Copier{Src: s.Src, Dst: s.Dst, Opt: gmailcopy.Options{LabelPrefix: s.Opt.LabelPrefix}}
+	cp := &gmailcopy.Copier{Src: s.Src, Dst: s.Dst, Opt: gmailcopy.Options{LabelPrefix: s.Opt.LabelPrefix},
+		Labels: labelStore{s.DB}}
 	w := &worker{s: s, cp: cp, runID: runID, maxAttempts: maxAttempts}
 	defer func() {
 		sum.Listed, sum.Copied = int(w.listed.Load()), int(w.copied.Load())
@@ -140,18 +141,31 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	// Decide what this run feeds to the workers.
 	var feed func(context.Context, chan<- job) error
 	var newCursor string
+	refreshAll := false // a recovery listing also re-checks labels of copies
 	cursor, err := s.DB.Cursor(ctx, state.Gmail)
+	historyID, coversSpamTrash := strings.CutSuffix(cursor, spamTrashSuffix)
 	switch {
+	case err == nil && s.Opt.IncludeSpamTrash && !coversSpamTrash:
+		// The history only tracked messages outside Spam and Trash, so
+		// list everything once to find the newly included ones.
+		refreshAll = true
+		if err := s.DB.AddEvent(ctx, runID, state.Event{Kind: state.EventWarning,
+			Detail: "now including Spam and Trash; checked every message"}); err != nil {
+			return sum, err
+		}
 	case err == nil:
-		ch, next, herr := s.readHistory(ctx, cursor, w)
+		ch, next, herr := s.readHistory(ctx, historyID, w)
 		switch {
 		case errors.Is(herr, errHistoryExpired):
-			sum.HistoryExpired = true
+			sum.HistoryExpired, refreshAll = true, true
 			if err := s.DB.AddEvent(ctx, runID, state.Event{Kind: state.EventWarning,
 				Detail: "Gmail no longer has the change history since the last run; checked every message instead"}); err != nil {
 				return sum, err
 			}
 		case herr != nil:
+			if errors.Is(herr, ErrDailyQuota) || ctx.Err() != nil {
+				outcome = state.OutcomeInterrupted
+			}
 			return sum, herr
 		default:
 			sum.Incremental, w.incremental = true, true
@@ -167,7 +181,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 			return sum, fmt.Errorf("reading old mailbox: %w", err)
 		}
 		newCursor = strconv.FormatUint(prof.HistoryId, 10)
-		feed = func(ctx context.Context, out chan<- job) error { return s.list(ctx, out, w) }
+		feed = func(ctx context.Context, out chan<- job) error { return s.list(ctx, out, w, refreshAll) }
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -209,6 +223,9 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 			sum.GaveUp++
 		}
 	}
+	if s.Opt.IncludeSpamTrash {
+		newCursor += spamTrashSuffix
+	}
 	if err := s.DB.SetCursor(ctx, state.Gmail, newCursor); err != nil {
 		return sum, err
 	}
@@ -217,9 +234,13 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	return sum, nil
 }
 
+// spamTrashSuffix marks a saved history cursor whose earlier runs included
+// Spam and Trash.
+const spamTrashSuffix = "+spamtrash"
+
 // list pages through every source message and feeds them all; the workers
-// skip those already recorded.
-func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker) error {
+// skip those already recorded, or with refresh, re-check their labels.
+func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker, refresh bool) error {
 	q := "-in:chats -in:drafts"
 	page := ""
 	for {
@@ -238,7 +259,7 @@ func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker) error {
 		for _, m := range resp.Messages {
 			w.listed.Add(1)
 			select {
-			case out <- job{id: m.Id}:
+			case out <- job{id: m.Id, refresh: refresh}:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -415,7 +436,6 @@ func (w *worker) one(ctx context.Context, j job) error {
 	}
 	db := w.s.DB
 	it, err := db.Get(ctx, state.Gmail, j.id)
-	recorded := err == nil
 	switch {
 	case errors.Is(err, state.ErrNotFound):
 	case err != nil:
@@ -431,10 +451,15 @@ func (w *worker) one(ctx context.Context, j job) error {
 		// Given up on (counted in Summary.GaveUp); list it in this run too.
 		return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventFailed, SrcID: j.id,
 			Detail: "no longer retried after " + strconv.Itoa(it.Attempts) + " attempts: " + it.LastError})
+	case it.Status == state.StatusFailed && it.DstID != "":
+		// Copied earlier; a label update failed. Retry the update on the
+		// existing copy rather than copying again.
+		return w.refreshLabels(ctx, it)
 	}
 
-	if j.refresh && !recorded {
-		// Seen only through a label change: check it is something we copy.
+	if w.incremental {
+		// History entries may not carry labels, and a failed message may
+		// have moved since: check it is something we copy.
 		labels, gone, err := w.sourceLabels(ctx, j.id)
 		if err != nil {
 			return w.fail(ctx, j.id, err)
@@ -517,6 +542,10 @@ func (w *worker) refreshLabels(ctx context.Context, it *state.Item) error {
 	before := splitLabels(it.SrcVersion)
 	if LabelVersion(now) == LabelVersion(before) {
 		w.already.Add(1)
+		if it.Status != state.StatusDone {
+			it.Status = state.StatusDone
+			return w.s.DB.Put(ctx, *it)
+		}
 		return nil
 	}
 	cur, old := w.s.mirrored(now), w.s.mirrored(before)
@@ -598,4 +627,22 @@ func splitLabels(v string) []string {
 		return nil
 	}
 	return strings.Split(v, ",")
+}
+
+// labelStore keeps the Gmail label mapping in the state database.
+type labelStore struct{ db *state.DB }
+
+func (l labelStore) LabelDest(ctx context.Context, srcLabelID string) (string, bool, error) {
+	it, err := l.db.Get(ctx, state.GmailLabel, srcLabelID)
+	if errors.Is(err, state.ErrNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return it.DstID, true, nil
+}
+
+func (l labelStore) SetLabelDest(ctx context.Context, srcLabelID, dstLabelID string) error {
+	return l.db.Put(ctx, state.Item{Service: state.GmailLabel, SrcID: srcLabelID, DstID: dstLabelID, Status: state.StatusDone})
 }
