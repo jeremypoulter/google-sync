@@ -197,6 +197,15 @@ func (s *Server) addLabel(name string) string {
 	return id
 }
 
+// RenameLabel changes a label's name; its ID stays the same.
+func (s *Server) RenameLabel(id, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.labels[id]; ok {
+		l.Name = name
+	}
+}
+
 // DeleteLabel deletes a user label and takes it off every message.
 func (s *Server) DeleteLabel(id string) {
 	s.mu.Lock()

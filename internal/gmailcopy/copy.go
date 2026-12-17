@@ -179,18 +179,26 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string, create bool) (i
 			continue
 		}
 		l, ok := c.srcLabels[id]
-		if !ok && !create && c.Labels != nil {
-			// Deleted in the old account since it was copied: use the
-			// remembered mapping so it can still be removed.
-			dstID, found, err := c.Labels.LabelDest(ctx, id)
+		if (ok && l.Type != "system") || (!ok && !create) {
+			// Label IDs never change but names can, and a label may since
+			// have been deleted in the old account: prefer the mapping
+			// remembered when it was first copied.
+			dstID, found, err := c.rememberedLabel(ctx, id)
 			if err != nil {
 				return nil, nil, err
 			}
 			if found && c.dstIDs[dstID] {
 				ids = append(ids, dstID)
-				names = append(names, dstID)
+				if ok {
+					names = append(names, c.Opt.LabelPrefix+l.Name)
+				} else {
+					names = append(names, dstID)
+				}
+				continue
 			}
-			continue
+			if !ok {
+				continue
+			}
 		}
 		if !ok || l.Type == "system" {
 			continue // DRAFT, CHAT, or an unknown system label
@@ -223,6 +231,23 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string, create bool) (i
 		names = append(names, name)
 	}
 	return ids, names, nil
+}
+
+// rememberedLabel returns the saved destination label for a source label.
+// The caller holds c.mu.
+func (c *Copier) rememberedLabel(ctx context.Context, srcID string) (string, bool, error) {
+	if c.Labels == nil {
+		return "", false, nil
+	}
+	if d, ok := c.stored[srcID]; ok {
+		return d, true, nil
+	}
+	d, found, err := c.Labels.LabelDest(ctx, srcID)
+	if err != nil || !found {
+		return "", false, err
+	}
+	c.stored[srcID] = d
+	return d, true, nil
 }
 
 func (c *Copier) loadLabels(ctx context.Context) error {

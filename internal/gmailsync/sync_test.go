@@ -646,3 +646,109 @@ func TestQuotaWhileReadingHistoryIsAnInterruption(t *testing.T) {
 		t.Errorf("outcome %q", run.Outcome)
 	}
 }
+
+func TestChangesWhileFirstSyncIsPausedAreNotLost(t *testing.T) {
+	e := setup(t)
+	e.seed(40)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.sy.Progress = func(p Progress) {
+		if p.Copied >= 5 {
+			cancel()
+		}
+	}
+	if _, err := e.sy.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v", err)
+	}
+	e.sy.Progress = nil
+	bg := context.Background()
+	copied, err := e.db.Copied(bg, state.Gmail)
+	if err != nil || len(copied) == 0 {
+		t.Fatalf("copied %v %v", copied, err)
+	}
+	early := copied[0]
+	e.src.SetLabels(early.SrcID, []string{"STARRED"}, nil) // while paused
+
+	if _, err := e.sy.Run(bg); err != nil { // finishes the first sync
+		t.Fatal(err)
+	}
+	sum, err := e.sy.Run(bg)
+	if err != nil || !sum.Incremental || sum.Updated != 1 {
+		t.Fatalf("incremental run %+v %v", sum, err)
+	}
+	if got := e.dstLabelNames(early.DstID); !slices.Contains(got, "STARRED") {
+		t.Errorf("labels %v, want STARRED", got)
+	}
+}
+
+func TestRenamedLabelIsStillRemovedFromCopy(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	work := e.src.AddLabel("Work")
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", work)
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aDst := e.copyOf(t, a)
+	e.src.RenameLabel(work, "Renamed")
+	e.src.SetLabels(a, nil, []string{work})
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Updated != 1 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+	if got, want := e.dstLabelNames(aDst), []string{"INBOX"}; !slices.Equal(got, want) {
+		t.Errorf("labels %v, want %v", got, want)
+	}
+}
+
+func TestHistoryRecoveryCatchesCopiesMovedToTrashOrDeleted(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", "UNREAD")
+	b := e.src.Add(fakegmail.Raw("b@example", "b"), "INBOX")
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aDst := e.copyOf(t, a)
+	e.src.SetLabels(a, []string{"TRASH"}, []string{"UNREAD", "INBOX"})
+	e.src.Delete(b)
+	e.src.ExpireHistory()
+
+	sum, err := e.sy.Run(ctx)
+	if err != nil || !sum.HistoryExpired || sum.Updated != 1 || sum.DeletedAtSource != 2 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+	if got := e.dstLabelNames(aDst); slices.Contains(got, "UNREAD") {
+		t.Errorf("labels %v still unread", got)
+	}
+	// Each is reported once.
+	e.src.ExpireHistory()
+	if sum, err := e.sy.Run(ctx); err != nil || sum.DeletedAtSource != 0 {
+		t.Fatalf("second recovery %+v %v", sum, err)
+	}
+}
+
+func TestDeletionAfterFailedLabelUpdateIsReported(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", "UNREAD")
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.SetLabels(a, nil, []string{"UNREAD"})
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/modify") {
+			return http.StatusBadRequest, "invalidArgument"
+		}
+		return 0, ""
+	})
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Failed != 1 {
+		t.Fatalf("failing run %+v %v", sum, err)
+	}
+	e.dst.SetFault(nil)
+	e.src.Delete(a)
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.DeletedAtSource != 1 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+}

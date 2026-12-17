@@ -181,11 +181,25 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 		return sum, err
 	}
 	if feed == nil {
-		prof, err := s.Src.Users.GetProfile("me").Context(ctx).Do()
-		if err != nil {
-			return sum, fmt.Errorf("reading old mailbox: %w", err)
+		// The history point the listing starts from is kept until the
+		// listing completes, so changes made while an interrupted listing
+		// waits to be resumed are still read from history afterwards.
+		start, err := s.DB.Cursor(ctx, listStartKey)
+		switch {
+		case errors.Is(err, state.ErrNotFound):
+			prof, err := s.Src.Users.GetProfile("me").Context(ctx).Do()
+			if err != nil {
+				return sum, fmt.Errorf("reading old mailbox: %w", err)
+			}
+			start = strconv.FormatUint(prof.HistoryId, 10)
+			if err := s.DB.SetCursor(ctx, listStartKey, start); err != nil {
+				return sum, err
+			}
+		case err != nil:
+			return sum, err
 		}
-		newCursor = strconv.FormatUint(prof.HistoryId, 10)
+		newCursor = start
+		w.recovering = refreshAll
 		feed = func(ctx context.Context, out chan<- job) error { return s.list(ctx, out, w, refreshAll) }
 	}
 
@@ -241,6 +255,9 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	if err := s.DB.SetCursor(ctx, state.Gmail, newCursor); err != nil {
 		return sum, err
 	}
+	if err := s.DB.ClearCursor(ctx, listStartKey); err != nil {
+		return sum, err
+	}
 	outcome = state.OutcomeCompleted
 	s.report(w, false, true)
 	return sum, nil
@@ -250,11 +267,19 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 // Spam and Trash.
 const spamTrashSuffix = "+spamtrash"
 
+// listStartKey holds the history point a full listing started from until
+// that listing completes.
+const listStartKey = state.Gmail + "-list-start"
+
 // list pages through every source message and feeds them all; the workers
 // skip those already recorded, or with refresh, re-check their labels.
 func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker, refresh bool) error {
 	q := "-in:chats -in:drafts"
 	page := ""
+	var seen map[string]bool
+	if refresh {
+		seen = map[string]bool{}
+	}
 	for {
 		call := s.Src.Users.Messages.List("me").Q(q).MaxResults(500).
 			IncludeSpamTrash(s.Opt.IncludeSpamTrash).Fields("messages(id),nextPageToken").Context(ctx)
@@ -270,6 +295,9 @@ func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker, refresh bo
 		}
 		for _, m := range resp.Messages {
 			w.listed.Add(1)
+			if seen != nil {
+				seen[m.Id] = true
+			}
 			select {
 			case out <- job{id: m.Id, refresh: refresh}:
 			case <-ctx.Done():
@@ -278,10 +306,30 @@ func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker, refresh bo
 		}
 		s.report(w, resp.NextPageToken != "", false)
 		if resp.NextPageToken == "" {
-			return nil
+			break
 		}
 		page = resp.NextPageToken
 	}
+	if !refresh {
+		return nil
+	}
+	// Copies the listing left out (moved to Spam or Trash, or deleted)
+	// still need their changes picked up.
+	copied, err := s.DB.Copied(ctx, state.Gmail)
+	if err != nil {
+		return err
+	}
+	for _, it := range copied {
+		if seen[it.SrcID] {
+			continue
+		}
+		select {
+		case out <- job{id: it.SrcID, refresh: true}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // changes is what the mailbox history says happened since the cursor.
@@ -365,13 +413,13 @@ func (s *Syncer) feedChanges(ctx context.Context, ch *changes, out chan<- job, w
 	for _, id := range ch.deleted {
 		gone[id] = true
 		it, err := s.DB.Get(ctx, state.Gmail, id)
-		if errors.Is(err, state.ErrNotFound) || (err == nil && it.Status != state.StatusDone) {
-			continue
+		if errors.Is(err, state.ErrNotFound) || (err == nil && (it.DstID == "" || it.Status == state.StatusSkipped)) {
+			continue // never copied, or already reported
 		}
 		if err != nil {
 			return err
 		}
-		if err := w.deletedAtSource(ctx, id, "deleted in the old account; kept in the new one"); err != nil {
+		if err := w.goneAtSource(ctx, it); err != nil {
 			return err
 		}
 	}
@@ -442,6 +490,8 @@ type worker struct {
 	// lack of permission; later label changes are then skipped, but new
 	// mail is still copied.
 	needsSignIn atomic.Bool
+	// recovering is set when a full listing stands in for lost history.
+	recovering bool
 }
 
 // one handles a single message. It returns an error only for problems that
@@ -553,6 +603,9 @@ func (w *worker) refreshLabels(ctx context.Context, it *state.Item) error {
 		return w.fail(ctx, it.SrcID, err)
 	}
 	if gone {
+		if w.recovering {
+			return w.goneAtSource(ctx, it) // no history to report it from
+		}
 		return nil // reported from the history's deletion record
 	}
 	before := splitLabels(it.SrcVersion)
@@ -617,6 +670,16 @@ func insufficientScope(err error) bool {
 	}
 	return strings.Contains(gerr.Message, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
 		strings.Contains(gerr.Body, "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+}
+
+// goneAtSource reports a copied message deleted in the old account and stops
+// tracking it, so it is reported once.
+func (w *worker) goneAtSource(ctx context.Context, it *state.Item) error {
+	if err := w.deletedAtSource(ctx, it.SrcID, "deleted in the old account; kept in the new one"); err != nil {
+		return err
+	}
+	it.Status, it.LastError = state.StatusSkipped, "deleted in the old account"
+	return w.s.DB.Put(ctx, *it)
 }
 
 func (w *worker) deletedAtSource(ctx context.Context, id, detail string) error {

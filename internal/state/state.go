@@ -240,6 +240,29 @@ func (s *DB) Fail(ctx context.Context, service, srcID string, cause error) (int,
 	return n, err
 }
 
+// Copied lists items that have a copy in the new account and are still
+// tracked (done, or failed on a later update).
+func (s *DB) Copied(ctx context.Context, service string) ([]Item, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT src_id, dst_id, src_version, dst_version, status, attempts, last_error, updated
+		 FROM items WHERE service = ? AND dst_id != '' AND status IN ('done', 'failed') ORDER BY src_id`, service)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Item
+	for rows.Next() {
+		it := Item{Service: service}
+		var updated int64
+		if err := rows.Scan(&it.SrcID, &it.DstID, &it.SrcVersion, &it.DstVersion, &it.Status, &it.Attempts, &it.LastError, &updated); err != nil {
+			return nil, err
+		}
+		it.Updated = time.UnixMilli(updated)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
 // Failed lists items whose last attempt failed and that have been tried
 // fewer than maxAttempts times (0 means no limit).
 func (s *DB) Failed(ctx context.Context, service string, maxAttempts int) ([]Item, error) {
