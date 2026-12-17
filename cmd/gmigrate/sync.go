@@ -125,6 +125,9 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		if sum.DeletedAtSource > 0 {
 			fmt.Fprintf(out, "%d copied messages were deleted or trashed in the old account; they are kept in the new one.\n", sum.DeletedAtSource)
 		}
+		if sum.LabelsPending > 0 {
+			fmt.Fprintf(out, "%d label changes were not applied yet: the new account's sign-in does not allow it.\n", sum.LabelsPending)
+		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
 			printGaveUp(out, db)

@@ -61,7 +61,9 @@ separate `--profile` for that.
 
 Mirroring label changes needs the new account's `gmail.modify` permission,
 which the M0 build did not ask for. An account signed in with the M0 build
-can still do the first full sync, but the first time a later run needs to
-change a label it stops and asks you to run `gmigrate signin new` again.
+can still do the first full sync. Later runs still copy new mail, but leave
+label changes (and the report of mail deleted or trashed in the old account)
+until you run `gmigrate signin new` again; the run says how many are
+waiting and the next run after signing in applies them.
 Signing in again restarts the 8-day token age, so if the M0 token check is
 still running, wait until it has passed first.

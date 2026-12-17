@@ -92,6 +92,10 @@ type Summary struct {
 	// DeletedAtSource counts copied messages deleted (or moved to Trash or
 	// Spam) in the old account since; they are kept in the new account.
 	DeletedAtSource int
+	// LabelsPending counts label changes not applied because the new
+	// account's sign-in lacks permission; the run then returns
+	// ErrNeedsSignIn and the next run after signing in applies them.
+	LabelsPending int
 	// GaveUp is how many messages have failed MaxAttempts times and are no
 	// longer retried (they are in the report).
 	GaveUp int
@@ -134,6 +138,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 		sum.Listed, sum.Copied = int(w.listed.Load()), int(w.copied.Load())
 		sum.Updated, sum.Already = int(w.updated.Load()), int(w.already.Load())
 		sum.Failed, sum.DeletedAtSource = int(w.failed.Load()), int(w.deleted.Load())
+		sum.LabelsPending = int(w.pending.Load())
 		// Record the outcome even if ctx was cancelled.
 		_ = s.DB.EndRun(context.WithoutCancel(ctx), runID, outcome)
 	}()
@@ -222,6 +227,13 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 		if it.Attempts >= maxAttempts {
 			sum.GaveUp++
 		}
+	}
+	if w.needsSignIn.Load() {
+		// Mail is copied, but some label changes are not. Keep the old
+		// cursor so the next run, after signing in again, sees them.
+		outcome = state.OutcomeInterrupted
+		s.report(w, false, true)
+		return sum, ErrNeedsSignIn
 	}
 	if s.Opt.IncludeSpamTrash {
 		newCursor += spamTrashSuffix
@@ -425,7 +437,11 @@ type worker struct {
 	maxAttempts int
 	incremental bool
 
-	listed, copied, updated, already, failed, deleted atomic.Int64
+	listed, copied, updated, already, failed, deleted, pending atomic.Int64
+	// needsSignIn is set once the new account refuses a label change for
+	// lack of permission; later label changes are then skipped, but new
+	// mail is still copied.
+	needsSignIn atomic.Bool
 }
 
 // one handles a single message. It returns an error only for problems that
@@ -552,9 +568,15 @@ func (w *worker) refreshLabels(ctx context.Context, it *state.Item) error {
 	add := slices.DeleteFunc(slices.Clone(cur), func(l string) bool { return slices.Contains(old, l) })
 	remove := slices.DeleteFunc(slices.Clone(old), func(l string) bool { return slices.Contains(cur, l) })
 	if len(add) > 0 || len(remove) > 0 {
+		if w.needsSignIn.Load() {
+			w.pending.Add(1) // left for the run after signing in again
+			return nil
+		}
 		if err := w.cp.ModifyLabels(ctx, it.DstID, add, remove); err != nil {
 			if insufficientScope(err) {
-				return ErrNeedsSignIn
+				w.needsSignIn.Store(true)
+				w.pending.Add(1)
+				return nil
 			}
 			return w.fail(ctx, it.SrcID, err)
 		}

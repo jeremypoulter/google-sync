@@ -463,28 +463,51 @@ func TestInterruptedIncrementalRunRepeatsSafely(t *testing.T) {
 	}
 }
 
-func TestOldSignInWithoutModifyScopeStopsWithAdvice(t *testing.T) {
+func TestOldSignInWithoutModifyScopeStillCopiesNewMail(t *testing.T) {
 	e := setup(t)
+	e.sy.Opt.Workers = 4
 	ctx := context.Background()
 	a := e.src.Add(fakegmail.Raw("a@example", "a"), "INBOX", "UNREAD")
+	b := e.src.Add(fakegmail.Raw("b@example", "b"), "INBOX", "UNREAD")
 	if _, err := e.sy.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.src.SetLabels(a, nil, []string{"UNREAD"})
+	e.src.SetLabels(b, []string{"STARRED"}, nil)
+	for i := range 10 {
+		e.src.Add(fakegmail.Raw(fmt.Sprintf("new%d@example", i), "new"), "INBOX")
+	}
+	var modifies atomic.Int32
 	e.dst.SetFault(func(r *http.Request) (int, string) {
 		if strings.HasSuffix(r.URL.Path, "/modify") {
+			modifies.Add(1)
 			return http.StatusForbidden, "insufficientPermissions"
 		}
 		return 0, ""
 	})
-	if _, err := e.sy.Run(ctx); !errors.Is(err, ErrNeedsSignIn) {
+	sum, err := e.sy.Run(ctx)
+	if !errors.Is(err, ErrNeedsSignIn) {
 		t.Fatalf("err %v, want ErrNeedsSignIn", err)
 	}
-	// Nothing is lost: after signing in again the change is applied.
+	if sum.Copied != 10 || sum.LabelsPending != 2 || sum.Failed != 0 {
+		t.Fatalf("run %+v", sum)
+	}
+	if n := modifies.Load(); n > 4 {
+		t.Errorf("%d refused label updates; later ones should be skipped", n)
+	}
+	run, _ := e.db.LastRun(ctx, state.Gmail)
+	if run.Outcome != state.OutcomeInterrupted {
+		t.Errorf("outcome %q", run.Outcome)
+	}
+	// Nothing is lost: after signing in again the changes are applied and
+	// nothing is copied twice.
 	e.dst.SetFault(nil)
-	sum, err := e.sy.Run(ctx)
-	if err != nil || sum.Updated != 1 {
+	sum, err = e.sy.Run(ctx)
+	if err != nil || sum.Updated != 2 || sum.Copied != 0 {
 		t.Fatalf("after sign-in %+v %v", sum, err)
+	}
+	if n := len(e.dst.Messages()); n != 12 {
+		t.Fatalf("dest has %d messages", n)
 	}
 }
 
