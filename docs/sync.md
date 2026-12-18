@@ -59,7 +59,9 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 - Each file is copied server side, as in the M0 spike: it is shared to the
   new account for a moment, copied (Google Docs, Sheets and Slides stay
   native), and the share is removed. A share that cannot be removed is
-  remembered and removed at the start of the next run.
+  remembered and removed at the start of the next run. Each share is
+  written to `state.db` before it is made, so even after a crash the next
+  run finds and removes it.
 - Shortcuts, Google Sites, My Maps and Jamboards cannot be copied by the
   Drive API; they are counted as "not copyable" at the end of the run.
 - Copies are new files with new links. Comments, suggestions and version
@@ -74,7 +76,10 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 records every copied item, where each sync got to, and what each run did. It
 is not the only record: if it is deleted, the next run checks the new account
 for each message's `Message-ID` and each file's or folder's `srcId` app
-property, and does not copy those again; it is just slower. The rare message
+property, and does not copy those again; it is just slower. One exception:
+a Drive file edited in the old account since its last copy gets a fresh
+copy (the old copy goes to the new account's Trash, so links to it stop
+working), which is what the next run would have done anyway. The rare message
 with no `Message-ID` header can only be matched through `state.db`, so after
 losing it such messages are imported again.
 

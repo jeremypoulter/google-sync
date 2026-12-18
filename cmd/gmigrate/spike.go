@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -17,6 +18,7 @@ import (
 	"github.com/jeremypoulter/google-sync/internal/drivecopy"
 	"github.com/jeremypoulter/google-sync/internal/gmailcopy"
 	"github.com/jeremypoulter/google-sync/internal/profile"
+	"github.com/jeremypoulter/google-sync/internal/state"
 )
 
 // clients returns HTTP clients for both accounts of a profile.
@@ -123,7 +125,7 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 	cp := &drivecopy.Copier{Src: src, Dst: dst, DstEmail: dstAcct.Email, DstFolder: *folder}
 
 	// Remove any temporary shares an earlier run could not clean up.
-	if err := removeLeftoverShares(ctx, p, cp, out); err != nil {
+	if err := removeLeftoverShares(ctx, p, nil, cp, out); err != nil {
 		if errors.Is(err, errNotSignedIn) {
 			return err
 		}
@@ -184,34 +186,58 @@ func cmdSpikeDrive(ctx context.Context, args []string, out io.Writer) error {
 var errNotSignedIn = errors.New("old account: not signed in (run: gmigrate signin old)")
 
 // removeLeftoverShares removes temporary shares an earlier run could not
-// clean up. It fails if any are still in place, because a later copy could
-// otherwise mistake a leftover temporary share for a share the person made.
-func removeLeftoverShares(ctx context.Context, p *profile.Profile, cp *drivecopy.Copier, out io.Writer) error {
-	if len(p.PendingUnshares) == 0 {
-		return nil
-	}
+// remove (or may not have got to, after a crash): those in the profile from
+// the spike, and those in the sync state if db is set.
+func removeLeftoverShares(ctx context.Context, p *profile.Profile, db *state.DB, cp *drivecopy.Copier, out io.Writer) error {
 	srcAcct := p.Accounts[config.RoleOld]
 	if srcAcct == nil {
 		return errNotSignedIn
 	}
-	mine, others := p.PendingUnsharesFor(srcAcct.Email)
-	if len(others) > 0 {
-		return fmt.Errorf("temporary shares from an earlier run belong to another old account (%s); sign in to that account again to remove them", others[0].SourceEmail)
-	}
-	var still []profile.PendingUnshare
-	for _, pu := range mine {
-		if err := cp.Unshare(ctx, pu.FileID, pu.PermID); err != nil {
-			fmt.Fprintf(out, "Still cannot remove the temporary share on %s: %v\n", pu.FileID, err)
-			still = append(still, pu)
-			continue
+	left := 0
+	if len(p.PendingUnshares) > 0 {
+		mine, others := p.PendingUnsharesFor(srcAcct.Email)
+		if len(others) > 0 {
+			return fmt.Errorf("temporary shares from an earlier run belong to another old account (%s); sign in to that account again to remove them", others[0].SourceEmail)
 		}
-		fmt.Fprintf(out, "Removed a leftover temporary share on %s\n", pu.FileID)
+		var still []profile.PendingUnshare
+		for _, pu := range mine {
+			if err := cp.Unshare(ctx, pu.FileID, pu.PermID); err != nil {
+				fmt.Fprintf(out, "Still cannot remove the temporary share on %s: %v\n", pu.FileID, err)
+				still = append(still, pu)
+				continue
+			}
+			fmt.Fprintf(out, "Removed a leftover temporary share on %s\n", pu.FileID)
+		}
+		p.PendingUnshares = still
+		if err := p.Save(); err != nil {
+			return err
+		}
+		left += len(still)
 	}
-	p.PendingUnshares = still
-	if err := p.Save(); err != nil {
-		return err
+	if db != nil {
+		shares, err := db.Shares(ctx)
+		if err != nil {
+			return err
+		}
+		for _, sh := range shares {
+			if !strings.EqualFold(sh.SrcEmail, srcAcct.Email) {
+				return fmt.Errorf("temporary shares from an earlier run belong to another old account (%s); sign in to that account again to remove them", sh.SrcEmail)
+			}
+			var err error
+			if sh.PermID != "" {
+				err = cp.Unshare(ctx, sh.FileID, sh.PermID)
+			} else {
+				err = cp.RemoveShareTo(ctx, sh.FileID)
+			}
+			if err != nil {
+				fmt.Fprintf(out, "Still cannot remove the temporary share on %s: %v\n", sh.FileID, err)
+				left++
+				continue
+			}
+			fmt.Fprintf(out, "Removed a leftover temporary share on %s\n", sh.FileID)
+		}
 	}
-	if len(still) > 0 {
+	if left > 0 {
 		return errors.New("temporary shares from an earlier run are still in place; try again later")
 	}
 	return nil

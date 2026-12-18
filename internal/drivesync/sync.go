@@ -79,6 +79,9 @@ type Summary struct {
 	Conflicts int // edited on both sides, left alone
 	Failed    int
 	GaveUp    int
+	// SharesLeft counts temporary shares that could not be removed; they
+	// are in the state's share record and removed at the next start.
+	SharesLeft int
 }
 
 // Syncer copies a My Drive.
@@ -87,13 +90,30 @@ type Syncer struct {
 	DB       *state.DB
 	// DstEmail is the new account's address, for the temporary shares.
 	DstEmail string
+	// SrcEmail is the old account's address; each temporary share is
+	// recorded in the state under it until the share is removed.
+	SrcEmail string
 	Opt      Options
 	// Progress, if set, is called from several goroutines; it must be quick.
 	Progress func(Progress)
-	// LeftShare is called when a temporary share could not be removed, so
-	// the caller can record it and retry later. It must be safe for
-	// concurrent use. If it returns an error the run stops.
-	LeftShare func(fileID, permID string) error
+}
+
+// shareRecord keeps temporary shares in the state database.
+type shareRecord struct {
+	db       *state.DB
+	srcEmail string
+}
+
+func (r shareRecord) IntendShare(ctx context.Context, fileID string) error {
+	return r.db.IntendShare(ctx, fileID, r.srcEmail)
+}
+
+func (r shareRecord) ShareGranted(ctx context.Context, fileID, permID string) error {
+	return r.db.ShareGranted(ctx, fileID, permID)
+}
+
+func (r shareRecord) ShareRemoved(ctx context.Context, fileID string) error {
+	return r.db.ShareRemoved(ctx, fileID)
 }
 
 // ErrDailyQuota is returned when a daily Drive limit was reached.
@@ -122,7 +142,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	sum := &Summary{RunID: runID}
 	outcome := state.OutcomeFailed
 	w := &worker{s: s, runID: runID, maxAttempts: maxAttempts,
-		cp: &drivecopy.Copier{Src: s.Src, Dst: s.Dst, DstEmail: s.DstEmail}}
+		cp: &drivecopy.Copier{Src: s.Src, Dst: s.Dst, DstEmail: s.DstEmail, Shares: shareRecord{s.DB, s.SrcEmail}}}
 	defer func() {
 		w.fill(sum)
 		_ = s.DB.EndRun(context.WithoutCancel(ctx), runID, outcome)
@@ -160,10 +180,15 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	defer cancel(nil)
 	jobs := make(chan *drive.File, 100)
 	var wg sync.WaitGroup
+	// The first worker error, kept even if the run was cancelled before it
+	// (cancel then keeps the earlier cause).
+	var workerErr error
+	var errOnce sync.Once
 	for range workers {
 		wg.Go(func() {
 			for f := range jobs {
 				if err := w.file(ctx, f, tree); err != nil {
+					errOnce.Do(func() { workerErr = err })
 					cancel(err)
 				}
 			}
@@ -189,6 +214,8 @@ feed:
 		return sum, ErrDailyQuota
 	case cause != nil && !errors.Is(cause, context.Canceled):
 		return sum, cause
+	case workerErr != nil && !errors.Is(workerErr, context.Canceled):
+		return sum, workerErr
 	case ctx.Err() != nil:
 		outcome = state.OutcomeInterrupted
 		return sum, ctx.Err()
@@ -312,7 +339,7 @@ type worker struct {
 	runID       int64
 	maxAttempts int
 
-	listed, folders, copied, updated, already, skipped, conflicts, failed atomic.Int64
+	listed, folders, copied, updated, already, skipped, conflicts, failed, sharesLeft atomic.Int64
 }
 
 func (w *worker) fill(sum *Summary) {
@@ -320,6 +347,7 @@ func (w *worker) fill(sum *Summary) {
 	sum.Copied, sum.Updated = int(w.copied.Load()), int(w.updated.Load())
 	sum.Already, sum.Skipped = int(w.already.Load()), int(w.skipped.Load())
 	sum.Conflicts, sum.Failed = int(w.conflicts.Load()), int(w.failed.Load())
+	sum.SharesLeft = int(w.sharesLeft.Load())
 }
 
 func (w *worker) report(listing, finished bool) {
@@ -397,6 +425,9 @@ func (w *worker) file(ctx context.Context, f *drive.File, t *tree) error {
 	case errors.Is(err, state.ErrNotFound):
 	case err != nil:
 		return err
+	case it.Status == state.StatusDone && it.SrcVersion != "" && it.SrcVersion != f.ModifiedTime:
+		// Edited in the old account since it was copied: CopyTo replaces
+		// the copy, or leaves it with a warning if it was edited too.
 	case it.Status == state.StatusDone || it.Status == state.StatusSkipped || it.Status == state.StatusConflict:
 		w.already.Add(1)
 		w.report(false, false)
@@ -417,21 +448,20 @@ func (w *worker) file(ctx context.Context, f *drive.File, t *tree) error {
 
 	parent, ok := t.dstParent(f, w.s.Opt.DstFolder)
 	if !ok {
-		return w.fail(ctx, f, errors.New("its folder could not be created"))
+		// Not a failure of this file: it is tried again, without using up
+		// its attempts, once its folder exists.
+		return w.blocked(ctx, f, "its folder could not be created")
 	}
 	res, err := w.cp.CopyTo(ctx, f.Id, parent)
 	var cleanup *drivecopy.CleanupError
 	if errors.As(err, &cleanup) {
-		if w.s.LeftShare == nil {
-			return err
-		}
-		if lerr := w.s.LeftShare(cleanup.FileID, cleanup.PermID); lerr != nil {
-			return fmt.Errorf("%w; also could not record it for retry: %v", err, lerr)
-		}
+		// The share is in the state's share record, and the next run
+		// removes it before copying anything.
+		w.sharesLeft.Add(1)
 		if res == nil || res.DestID == "" {
 			return w.fail(ctx, f, err)
 		}
-		err = nil // copied; the share is retried later
+		err = nil
 	}
 	if err != nil {
 		return w.fail(ctx, f, err)
@@ -471,6 +501,19 @@ func (w *worker) record(ctx context.Context, f *drive.File, res *drivecopy.Resul
 	}
 	w.report(false, false)
 	return nil
+}
+
+// blocked records a file that could not be tried this run, without counting
+// an attempt.
+func (w *worker) blocked(ctx context.Context, f *drive.File, why string) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := w.s.DB.Block(ctx, state.Drive, f.Id, why); err != nil {
+		return err
+	}
+	w.failed.Add(1)
+	return w.s.DB.AddEvent(ctx, w.runID, state.Event{Kind: state.EventFailed, SrcID: f.Id, Name: f.Name, Detail: why})
 }
 
 func (w *worker) fail(ctx context.Context, f *drive.File, err error) error {

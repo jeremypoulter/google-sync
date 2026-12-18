@@ -218,3 +218,27 @@ func TestBindAccounts(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+func TestShareLifecycle(t *testing.T) {
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	for _, id := range []string{"a", "b"} {
+		if err := db.IntendShare(ctx, id, "old@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.ShareGranted(ctx, "a", "perm1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ShareRemoved(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Shares(ctx)
+	if err != nil || len(got) != 1 || got[0] != (Share{FileID: "a", PermID: "perm1", SrcEmail: "old@example.com"}) {
+		t.Fatalf("shares %+v %v", got, err)
+	}
+}

@@ -231,9 +231,6 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := removeLeftoverShares(ctx, p, &drivecopy.Copier{Src: src, Dst: dst, DstEmail: dstAcct.Email}, out); err != nil {
-		return err
-	}
 	db, err := state.Open(p.Dir)
 	if err != nil {
 		return err
@@ -250,13 +247,16 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
 		return err
 	}
+	if err := removeLeftoverShares(ctx, p, db, &drivecopy.Copier{Src: src, Dst: dst, DstEmail: newEmail, Shares: noteRemoved{db}}, out); err != nil {
+		return err
+	}
 
 	fmt.Fprintf(out, "Syncing Drive: %s -> %s\n", srcAcct.Email, dstAcct.Email)
 	start := time.Now()
 	var mu sync.Mutex
 	last := time.Now()
 	sy := &drivesync.Syncer{
-		Src: src, Dst: dst, DB: db, DstEmail: dstAcct.Email,
+		Src: src, Dst: dst, DB: db, DstEmail: newEmail, SrcEmail: oldEmail,
 		Opt: drivesync.Options{DstFolder: *folder, Workers: *workers},
 		Progress: func(pr drivesync.Progress) {
 			mu.Lock()
@@ -272,12 +272,6 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 			fmt.Fprintf(out, "  %d found%s, %d folders made, %d copied, %d updated, %d already there, %d failed\n",
 				pr.Listed, listing, pr.Folders, pr.Copied, pr.Updated, pr.Already, pr.Failed)
 		},
-		LeftShare: func(fileID, permID string) error {
-			mu.Lock()
-			defer mu.Unlock()
-			p.PendingUnshares = append(p.PendingUnshares, profile.PendingUnshare{FileID: fileID, PermID: permID, SourceEmail: srcAcct.Email})
-			return p.Save()
-		},
 	}
 	sum, err := sy.Run(ctx)
 	if sum != nil {
@@ -291,8 +285,8 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 			printGaveUp(out, db, state.Drive, "file", drivesync.DefaultMaxAttempts)
 		}
 	}
-	if len(p.PendingUnshares) > 0 {
-		fmt.Fprintf(out, "%d temporary shares could not be removed; the next run removes them first.\n", len(p.PendingUnshares))
+	if sum != nil && sum.SharesLeft > 0 {
+		fmt.Fprintf(out, "%d temporary shares could not be removed; the next run removes them first.\n", sum.SharesLeft)
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -304,4 +298,15 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintln(out, "Run it again to retry the failed files.")
 	}
 	return nil
+}
+
+// noteRemoved lets the copier forget a share in the state once removed.
+type noteRemoved struct{ db *state.DB }
+
+func (n noteRemoved) IntendShare(context.Context, string) error { return nil }
+
+func (n noteRemoved) ShareGranted(context.Context, string, string) error { return nil }
+
+func (n noteRemoved) ShareRemoved(ctx context.Context, fileID string) error {
+	return n.db.ShareRemoved(ctx, fileID)
 }

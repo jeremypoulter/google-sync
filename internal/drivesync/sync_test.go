@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -21,8 +20,6 @@ type env struct {
 	src, dst *fakedrive.Server
 	db       *state.DB
 	sy       *Syncer
-	mu       sync.Mutex
-	left     []string
 }
 
 func setup(t *testing.T) *env {
@@ -37,13 +34,7 @@ func setup(t *testing.T) *env {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	e := &env{src: src, dst: dst, db: db}
-	e.sy = &Syncer{Src: srcSvc, Dst: dstSvc, DB: db, DstEmail: dstEmail, Opt: Options{Workers: 3},
-		LeftShare: func(fileID, permID string) error {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			e.left = append(e.left, fileID)
-			return nil
-		}}
+	e.sy = &Syncer{Src: srcSvc, Dst: dstSvc, DB: db, DstEmail: dstEmail, SrcEmail: "me@family.example", Opt: Options{Workers: 3}}
 	return e
 }
 
@@ -255,7 +246,7 @@ func TestDailyQuotaStops(t *testing.T) {
 	}
 }
 
-func TestLeftoverShareIsHandedBack(t *testing.T) {
+func TestLeftoverShareIsRecorded(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 	id := e.src.AddFile(&fakedrive.File{Name: "x.txt", Content: "x"})
@@ -269,7 +260,96 @@ func TestLeftoverShareIsHandedBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Copied != 1 || len(e.left) != 1 || e.left[0] != id {
-		t.Fatalf("sum %+v left %v", sum, e.left)
+	shares, _ := e.db.Shares(ctx)
+	if sum.Copied != 1 || sum.SharesLeft != 1 || len(shares) != 1 || shares[0].FileID != id || shares[0].PermID == "" {
+		t.Fatalf("sum %+v shares %+v", sum, shares)
+	}
+}
+
+func TestShareRecordedBeforeItIsMade(t *testing.T) {
+	// A crash right after Drive grants the share (simulated by losing the
+	// permission ID) still leaves a record the next start can act on.
+	e := setup(t)
+	ctx := context.Background()
+	id := e.src.AddFile(&fakedrive.File{Name: "x.txt", Content: "x"})
+	e.src.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodDelete {
+			return http.StatusInternalServerError, "backendError"
+		}
+		return 0, ""
+	})
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.SetFault(nil)
+	if err := e.db.ShareRemoved(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.IntendShare(ctx, id, "me@family.example"); err != nil {
+		t.Fatal(err)
+	}
+	cp := &drivecopy.Copier{Src: e.sy.Src, Dst: e.sy.Dst, DstEmail: dstEmail, Shares: shareRecord{e.db, "me@family.example"}}
+	if err := cp.RemoveShareTo(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if perms := e.src.Get(id).Perms; len(perms) != 0 {
+		t.Errorf("share still in place: %+v", perms)
+	}
+	if shares, _ := e.db.Shares(ctx); len(shares) != 0 {
+		t.Errorf("record not cleared: %+v", shares)
+	}
+}
+
+func TestSourceEditIsCopiedOnTheNextFullRun(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	id := e.src.AddFile(&fakedrive.File{Name: "x.txt", Content: "v1", MD5: "md5-v1"})
+	if _, err := e.sy.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.src.Edit(id, "v2")
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Updated != 1 {
+		t.Fatalf("run %+v %v", sum, err)
+	}
+	var live []string
+	for _, f := range e.dst.Files(false) {
+		if f.Name == "x.txt" {
+			live = append(live, f.Content)
+		}
+	}
+	if len(live) != 1 || live[0] != "v2" {
+		t.Errorf("destination x.txt contents %v, want [v2]", live)
+	}
+	// And it is not copied again after that.
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 0 || sum.Copied != 0 {
+		t.Fatalf("third run %+v %v", sum, err)
+	}
+}
+
+func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
+	e := setup(t)
+	e.sy.Opt.MaxAttempts = 2
+	ctx := context.Background()
+	folder := e.src.AddFolder("A", "")
+	file := e.src.AddFile(&fakedrive.File{Name: "a.txt", Content: "a", Parents: []string{folder}})
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPost && r.URL.Path == "/files" {
+			return http.StatusBadRequest, "invalid"
+		}
+		return 0, ""
+	})
+	for range 3 {
+		if _, err := e.sy.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.dst.SetFault(nil)
+	sum, err := e.sy.Run(ctx)
+	if err != nil || sum.Copied != 1 {
+		t.Fatalf("run after folder fixed %+v %v", sum, err)
+	}
+	if it, _ := e.db.Get(ctx, state.Drive, file); it == nil || it.Status != state.StatusDone {
+		t.Fatalf("a.txt %+v", it)
 	}
 }

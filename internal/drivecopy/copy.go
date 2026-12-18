@@ -60,6 +60,8 @@ type Copier struct {
 	DstFolder string
 	// Sleep is used between retries; tests replace it.
 	Sleep func(time.Duration)
+	// Shares, if set, records each temporary share durably.
+	Shares ShareTracker
 }
 
 const srcFields = "id,name,mimeType,modifiedTime,md5Checksum,size,trashed,capabilities(canCopy,canShare,canDownload)"
@@ -103,6 +105,7 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 		}
 		// Source edited, copy untouched: make a fresh copy, then trash the old.
 		res.Skipped, res.Replaced = false, true
+		res.SrcModified = f.ModifiedTime
 		replace = existing
 	}
 
@@ -143,7 +146,7 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 			// so record the value as it is now. Otherwise every later run
 			// would think the source had been edited.
 			if res != nil && res.DestID != "" && !res.Skipped {
-				mod, rerr := c.rerecordModified(ctx, f.Id, res.DestID)
+				mod, rerr := c.rerecordModified(ctx, f, res.DestID)
 				if rerr != nil && res.Warning == "" {
 					res.Warning = fmt.Sprintf("copied, but could not record the source's final modified time, so the next run may copy it again: %v", rerr)
 				}
@@ -174,12 +177,20 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 // rerecordModified stores the source's current modifiedTime on the copy, both
 // as srcModified and as the copy's own modifiedTime, which keeps "the copy is
 // unmodified" meaning modifiedTime == srcModified.
-func (c *Copier) rerecordModified(ctx context.Context, srcID, destID string) (string, error) {
+//
+// If the content changed while the copy was being made (a different md5,
+// for files that have one), the value from before the copy is kept, so the
+// next run sees the edit and copies it. Google Docs have no md5, so an edit
+// in those few seconds is indistinguishable from the share's own bump.
+func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, destID string) (string, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	f, err := c.Src.Files.Get(srcID).Fields("modifiedTime").SupportsAllDrives(true).Context(cctx).Do()
+	f, err := c.Src.Files.Get(before.Id).Fields("modifiedTime,md5Checksum").SupportsAllDrives(true).Context(cctx).Do()
 	if err != nil {
 		return "", err
+	}
+	if before.Md5Checksum != "" && f.Md5Checksum != before.Md5Checksum {
+		return before.ModifiedTime, nil
 	}
 	_, err = c.Dst.Files.Update(destID, &drive.File{
 		ModifiedTime:  f.ModifiedTime,
@@ -199,6 +210,15 @@ func (c *Copier) FindCopy(ctx context.Context, srcID string) (*drive.File, error
 		return list.Files[0], nil
 	}
 	return nil, nil
+}
+
+// ShareTracker keeps a durable record of temporary shares, written before a
+// share is made and removed once it is gone, so a crash in between still
+// leaves something to clean up.
+type ShareTracker interface {
+	IntendShare(ctx context.Context, fileID string) error
+	ShareGranted(ctx context.Context, fileID, permID string) error
+	ShareRemoved(ctx context.Context, fileID string) error
 }
 
 // CleanupError means the file was handled but its temporary share to the new
@@ -238,13 +258,25 @@ func (c *Copier) share(ctx context.Context, fileID string) (permID string, creat
 	if found != "" {
 		return found, false, nil
 	}
+	if c.Shares != nil {
+		if err := c.Shares.IntendShare(ctx, fileID); err != nil {
+			return "", false, fmt.Errorf("recording the temporary share on %s: %w", fileID, err)
+		}
+	}
 	p, err := c.Src.Permissions.Create(fileID, &drive.Permission{
 		Type:         "user",
 		Role:         "reader",
 		EmailAddress: c.DstEmail,
 	}).SendNotificationEmail(false).SupportsAllDrives(true).Fields("id").Context(ctx).Do()
 	if err != nil {
+		// Normally nothing was granted; the record is checked again at the
+		// start of the next run either way.
 		return "", false, fmt.Errorf("sharing file to %s (is sharing outside the domain allowed in the Admin console?): %w", c.DstEmail, err)
+	}
+	if c.Shares != nil {
+		// If this fails the record still names the file, and the next run
+		// looks the permission up by the new account's address.
+		_ = c.Shares.ShareGranted(context.WithoutCancel(ctx), fileID, p.Id)
 	}
 	return p.Id, true, nil
 }
@@ -258,15 +290,59 @@ func (c *Copier) Unshare(ctx context.Context, fileID, permID string) error {
 	defer cancel()
 	err := c.Src.Permissions.Delete(fileID, permID).SupportsAllDrives(true).Context(cctx).Do()
 	if err == nil {
-		return nil
+		return c.forget(cctx, fileID)
 	}
 	if isStatus(err, http.StatusNotFound) {
 		if _, gerr := c.Src.Files.Get(fileID).Fields("id").SupportsAllDrives(true).Context(cctx).Do(); gerr == nil {
-			return nil // file visible, permission already gone
+			return c.forget(cctx, fileID) // file visible, permission already gone
 		}
 		return fmt.Errorf("cannot confirm the temporary share on %s is gone: this account cannot see the file (is it the account that owns it?)", fileID)
 	}
 	return fmt.Errorf("removing temporary share on %s: %w", fileID, err)
+}
+
+func (c *Copier) forget(ctx context.Context, fileID string) error {
+	if c.Shares == nil {
+		return nil
+	}
+	if err := c.Shares.ShareRemoved(ctx, fileID); err != nil {
+		return fmt.Errorf("the temporary share on %s is gone, but recording that failed: %w", fileID, err)
+	}
+	return nil
+}
+
+// RemoveShareTo removes the new account's access to a source file when the
+// permission ID is not known (a run stopped before Drive returned it). It
+// is only for files listed in the share record, where any such access was
+// made by gmigrate.
+func (c *Copier) RemoveShareTo(ctx context.Context, fileID string) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	var found string
+	err := c.Src.Permissions.List(fileID).SupportsAllDrives(true).
+		Fields("nextPageToken,permissions(id,type,emailAddress)").
+		Pages(cctx, func(page *drive.PermissionList) error {
+			for _, p := range page.Permissions {
+				if p.Type == "user" && strings.EqualFold(p.EmailAddress, c.DstEmail) {
+					found = p.Id
+				}
+			}
+			return nil
+		})
+	if err != nil {
+		if isStatus(err, http.StatusNotFound) {
+			if _, gerr := c.Src.Files.Get(fileID).Fields("id").SupportsAllDrives(true).Context(cctx).Do(); isStatus(gerr, http.StatusNotFound) {
+				// The file is gone, so no access to it remains. (Callers
+				// have checked the right account is signed in.)
+				return c.forget(cctx, fileID)
+			}
+		}
+		return fmt.Errorf("reading sharing of %s: %w", fileID, err)
+	}
+	if found == "" {
+		return c.forget(cctx, fileID)
+	}
+	return c.Unshare(cctx, fileID, found)
 }
 
 // copyWithRetry calls files.copy as the destination, retrying 404s for a

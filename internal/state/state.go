@@ -121,6 +121,14 @@ var schema = []string{
 		key   TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	);`,
+	// Temporary Drive shares: a row is written before the share is made
+	// and removed once it is gone, so a crash in between leaves a record.
+	`CREATE TABLE shares (
+		file_id   TEXT PRIMARY KEY,
+		perm_id   TEXT NOT NULL DEFAULT '',
+		src_email TEXT NOT NULL,
+		created   INTEGER NOT NULL
+	);`,
 }
 
 // Open opens (or creates) the state file in a profile directory.
@@ -238,6 +246,18 @@ func (s *DB) Fail(ctx context.Context, service, srcID string, cause error) (int,
 		 RETURNING attempts`,
 		service, srcID, msg, s.stamp()).Scan(&n)
 	return n, err
+}
+
+// Block records that an item could not be tried this run (for example its
+// folder is missing). It is listed by Failed but uses up no attempt.
+func (s *DB) Block(ctx context.Context, service, srcID, why string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO items (service, src_id, status, attempts, last_error, updated)
+		 VALUES (?, ?, 'failed', 0, ?, ?)
+		 ON CONFLICT (service, src_id) DO UPDATE SET
+		   status = 'failed', last_error = excluded.last_error, updated = excluded.updated`,
+		service, srcID, why, s.stamp())
+	return err
 }
 
 // Copied lists items that have a copy in the new account and are still
