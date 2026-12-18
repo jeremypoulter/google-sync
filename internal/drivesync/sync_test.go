@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -351,5 +352,35 @@ func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
 	}
 	if it, _ := e.db.Get(ctx, state.Drive, file); it == nil || it.Status != state.StatusDone {
 		t.Fatalf("a.txt %+v", it)
+	}
+}
+
+func TestEditDuringCopyIsCopiedAgain(t *testing.T) {
+	for _, tc := range []struct{ name, mime string }{
+		{"x.txt", ""},
+		{"Plan", "application/vnd.google-apps.document"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			ctx := context.Background()
+			id := e.src.AddFile(&fakedrive.File{Name: tc.name, MimeType: tc.mime, Content: "v1"})
+			var once sync.Once
+			e.dst.SetFault(func(r *http.Request) (int, string) {
+				if strings.HasSuffix(r.URL.Path, "/copy") {
+					once.Do(func() { e.src.Edit(id, "v2") })
+				}
+				return 0, ""
+			})
+			if sum, err := e.sy.Run(ctx); err != nil || sum.Copied != 1 {
+				t.Fatalf("first run %+v %v", sum, err)
+			}
+			e.dst.SetFault(nil)
+			if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 1 {
+				t.Fatalf("second run should copy the edit again: %+v %v", sum, err)
+			}
+			if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 0 || sum.Copied != 0 {
+				t.Fatalf("third run %+v %v", sum, err)
+			}
+		})
 	}
 }

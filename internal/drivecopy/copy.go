@@ -127,6 +127,13 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 		meta.Parents = []string{dstFolder}
 	}
 
+	// Google Docs have no md5, so note their newest revision before the
+	// share: sharing moves modifiedTime but does not add a revision, so a
+	// new revision afterwards means someone edited the file mid-copy.
+	var revBefore string
+	if f.Md5Checksum == "" {
+		revBefore, _ = c.latestRevision(ctx, f.Id)
+	}
 	permID, created, err := c.share(ctx, f.Id)
 	if err != nil {
 		return nil, err
@@ -146,7 +153,7 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 			// so record the value as it is now. Otherwise every later run
 			// would think the source had been edited.
 			if res != nil && res.DestID != "" && !res.Skipped {
-				mod, rerr := c.rerecordModified(ctx, f, res.DestID)
+				mod, rerr := c.rerecordModified(ctx, f, revBefore, res.DestID)
 				if rerr != nil && res.Warning == "" {
 					res.Warning = fmt.Sprintf("copied, but could not record the source's final modified time, so the next run may copy it again: %v", rerr)
 				}
@@ -178,11 +185,12 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 // as srcModified and as the copy's own modifiedTime, which keeps "the copy is
 // unmodified" meaning modifiedTime == srcModified.
 //
-// If the content changed while the copy was being made (a different md5,
-// for files that have one), the value from before the copy is kept, so the
-// next run sees the edit and copies it. Google Docs have no md5, so an edit
-// in those few seconds is indistinguishable from the share's own bump.
-func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, destID string) (string, error) {
+// If the content changed while the copy was being made, the value from before
+// the copy is kept, so the next run sees the edit and copies it. A change is a
+// different md5 for files that have one, or a newer revision for Google Docs
+// (revBefore). If a Doc's revisions could not be read, an edit in those few
+// seconds can't be told apart from the share's own bump.
+func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBefore, destID string) (string, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	f, err := c.Src.Files.Get(before.Id).Fields("modifiedTime,md5Checksum").SupportsAllDrives(true).Context(cctx).Do()
@@ -192,11 +200,39 @@ func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, destI
 	if before.Md5Checksum != "" && f.Md5Checksum != before.Md5Checksum {
 		return before.ModifiedTime, nil
 	}
+	if before.Md5Checksum == "" && revBefore != "" {
+		rev, rerr := c.latestRevision(cctx, before.Id)
+		if rerr != nil || rev != revBefore {
+			return before.ModifiedTime, nil
+		}
+	}
 	_, err = c.Dst.Files.Update(destID, &drive.File{
 		ModifiedTime:  f.ModifiedTime,
 		AppProperties: map[string]string{PropSrcModified: f.ModifiedTime},
 	}).Context(cctx).Do()
 	return f.ModifiedTime, err
+}
+
+// latestRevision returns the id of the source file's newest revision.
+func (c *Copier) latestRevision(ctx context.Context, fileID string) (string, error) {
+	var last, page string
+	for {
+		call := c.Src.Revisions.List(fileID).Fields("nextPageToken,revisions(id)").PageSize(1000).Context(ctx)
+		if page != "" {
+			call = call.PageToken(page)
+		}
+		list, err := call.Do()
+		if err != nil {
+			return "", err
+		}
+		if n := len(list.Revisions); n > 0 {
+			last = list.Revisions[n-1].Id
+		}
+		if list.NextPageToken == "" {
+			return last, nil
+		}
+		page = list.NextPageToken
+	}
 }
 
 // FindCopy returns the destination file tagged with srcId, or nil.
