@@ -78,8 +78,10 @@ is not the only record: if it is deleted, the next run checks the new account
 for each message's `Message-ID` and each file's or folder's `srcId` app
 property, and does not copy those again; it is just slower. One exception:
 a Drive file edited in the old account since its last copy gets a fresh
-copy (the old copy goes to the new account's Trash, so links to it stop
-working), which is what the next run would have done anyway. The rare message
+copy if its copy in the new account is unchanged (the old copy goes to the
+new account's Trash, so links to it stop working), which is what the next run
+would have done anyway. If both were edited, the copy is left alone and the
+file is reported as a conflict. The rare message
 with no `Message-ID` header can only be matched through `state.db`, so after
 losing it such messages are imported again.
 

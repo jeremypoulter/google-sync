@@ -3,6 +3,7 @@ package drivesync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -382,5 +383,17 @@ func TestEditDuringCopyIsCopiedAgain(t *testing.T) {
 				t.Fatalf("third run %+v %v", sum, err)
 			}
 		})
+	}
+}
+
+func TestFirstErrSkipsCancellation(t *testing.T) {
+	var e firstErr
+	e.set(context.Canceled)
+	e.set(fmt.Errorf("reading state: %w", context.Canceled))
+	real := errors.New("saving record failed")
+	e.set(real)
+	e.set(errors.New("later"))
+	if e.get() != real {
+		t.Fatalf("got %v, want %v", e.get(), real)
 	}
 }

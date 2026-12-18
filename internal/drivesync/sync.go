@@ -180,15 +180,14 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	defer cancel(nil)
 	jobs := make(chan *drive.File, 100)
 	var wg sync.WaitGroup
-	// The first worker error, kept even if the run was cancelled before it
-	// (cancel then keeps the earlier cause).
-	var workerErr error
-	var errOnce sync.Once
+	// The first real worker error, kept even if the run was cancelled
+	// before it (cancel then keeps the earlier cause).
+	var workerErr firstErr
 	for range workers {
 		wg.Go(func() {
 			for f := range jobs {
 				if err := w.file(ctx, f, tree); err != nil {
-					errOnce.Do(func() { workerErr = err })
+					workerErr.set(err)
 					cancel(err)
 				}
 			}
@@ -214,8 +213,8 @@ feed:
 		return sum, ErrDailyQuota
 	case cause != nil && !errors.Is(cause, context.Canceled):
 		return sum, cause
-	case workerErr != nil && !errors.Is(workerErr, context.Canceled):
-		return sum, workerErr
+	case workerErr.get() != nil:
+		return sum, workerErr.get()
 	case ctx.Err() != nil:
 		outcome = state.OutcomeInterrupted
 		return sum, ctx.Err()
@@ -528,4 +527,28 @@ func (w *worker) fail(ctx context.Context, f *drive.File, err error) error {
 	}
 	w.failed.Add(1)
 	return w.s.DB.AddEvent(ctx, w.runID, state.Event{Kind: state.EventFailed, SrcID: f.Id, Name: f.Name, Detail: err.Error()})
+}
+
+// firstErr keeps the first error that is not just the run being cancelled,
+// so a cancellation seen by one worker can't hide a real failure in another.
+type firstErr struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (e *firstErr) set(err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err == nil {
+		e.err = err
+	}
+}
+
+func (e *firstErr) get() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err
 }
