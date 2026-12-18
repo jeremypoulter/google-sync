@@ -44,14 +44,46 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 - If Google's daily limit is reached, the run stops cleanly and says so. Run
   it again the next day.
 
+## Drive
+
+```powershell
+.\gmigrate.exe sync drive
+```
+
+- Copies every file and folder the old account **owns** in My Drive, keeping
+  the folder tree. Files shared with the old account by other people, and
+  shared drives, are not copied (an option for those comes later).
+- `--folder ID` puts the old My Drive inside a folder of the new account
+  (create it first, e.g. "From old account", and pass its ID from the URL).
+  Without it, everything lands at the top of the new My Drive.
+- Each file is copied server side, as in the M0 spike: it is shared to the
+  new account for a moment, copied (Google Docs, Sheets and Slides stay
+  native), and the share is removed. A share that cannot be removed is
+  remembered and removed at the start of the next run. Each share is
+  written to `state.db` before it is made, so even after a crash the next
+  run finds and removes it.
+- Shortcuts, Google Sites, My Maps and Jamboards cannot be copied by the
+  Drive API; they are counted as "not copyable" at the end of the run.
+- Copies are new files with new links. Comments, suggestions and version
+  history do not come across.
+- Running it again copies only files and folders not copied yet. Picking up
+  edits, renames and moves in the old account comes with incremental Drive
+  sync.
+
 ## Where the state lives
 
 `state.db` in the profile folder (`%LOCALAPPDATA%\GMigrate\profiles\<profile>\`)
 records every copied item, where each sync got to, and what each run did. It
 is not the only record: if it is deleted, the next run checks the new account
-for each message's `Message-ID` and does not copy those again, it is just
-slower. The rare message with no `Message-ID` header can only be matched
-through `state.db`, so after losing it such messages are imported again.
+for each message's `Message-ID` and each file's or folder's `srcId` app
+property, and does not copy those again; it is just slower. One exception:
+a Drive file edited in the old account since its last copy gets a fresh
+copy if its copy in the new account is unchanged (the old copy goes to the
+new account's Trash, so links to it stop working), which is what the next run
+would have done anyway. If both were edited, the copy is left alone and the
+file is reported as a conflict. The rare message
+with no `Message-ID` header can only be matched through `state.db`, so after
+losing it such messages are imported again.
 
 The state file belongs to one pair of accounts. A sync refuses to run if
 the profile is now signed in to a different old or new account; use a

@@ -10,9 +10,12 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/gmail/v1"
 
 	"github.com/jeremypoulter/google-sync/internal/config"
+	"github.com/jeremypoulter/google-sync/internal/drivecopy"
+	"github.com/jeremypoulter/google-sync/internal/drivesync"
 	"github.com/jeremypoulter/google-sync/internal/gmailsync"
 	"github.com/jeremypoulter/google-sync/internal/profile"
 	"github.com/jeremypoulter/google-sync/internal/state"
@@ -130,7 +133,7 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
-			printGaveUp(out, db)
+			printGaveUp(out, db, state.Gmail, "message", gmailsync.DefaultMaxAttempts)
 		}
 	}
 	switch {
@@ -165,17 +168,145 @@ func signedInAs(ctx context.Context, svc *gmail.Service, r config.Role, saved st
 	return prof.EmailAddress, nil
 }
 
+// driveSignedInAs asks Drive which account a sign-in reaches and checks that
+// it is the one the profile recorded.
+func driveSignedInAs(ctx context.Context, svc *drive.Service, r config.Role, saved string) (string, error) {
+	about, err := svc.About.Get().Fields("user(emailAddress)").Context(ctx).Do()
+	if err != nil {
+		return "", fmt.Errorf("checking the %s account's sign-in: %w", r, err)
+	}
+	if about.User == nil || !strings.EqualFold(about.User.EmailAddress, saved) {
+		got := "an unknown account"
+		if about.User != nil {
+			got = about.User.EmailAddress
+		}
+		return "", fmt.Errorf("the saved sign-in for the %s account reaches %s, but the profile records %s; run \"gmigrate signin %s\" again", r, got, saved, r)
+	}
+	return about.User.EmailAddress, nil
+}
+
 // printGaveUp lists messages that are no longer retried, with their last
 // error, so they can be found and copied by hand.
-func printGaveUp(out io.Writer, db *state.DB) {
-	failed, err := db.Failed(context.Background(), state.Gmail, 0)
+func printGaveUp(out io.Writer, db *state.DB, service, what string, maxAttempts int) {
+	failed, err := db.Failed(context.Background(), service, 0)
 	if err != nil {
 		fmt.Fprintf(out, "  (could not list them: %v)\n", err)
 		return
 	}
 	for _, it := range failed {
-		if it.Attempts >= gmailsync.DefaultMaxAttempts {
-			fmt.Fprintf(out, "  message %s: %s\n", it.SrcID, it.LastError)
+		if it.Attempts >= maxAttempts {
+			fmt.Fprintf(out, "  %s %s: %s\n", what, it.SrcID, it.LastError)
 		}
 	}
+}
+
+func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
+	var c common
+	fs := newFlags("sync drive", &c)
+	folder := fs.String("folder", "", "folder ID in the new account to put the old My Drive in (default: My Drive)")
+	workers := fs.Int("workers", 4, "files copied at once")
+	if _, err := parseInterspersed(fs, args); err != nil {
+		return err
+	}
+	p, err := c.open()
+	if err != nil {
+		return err
+	}
+	dstAcct, srcAcct := p.Accounts[config.RoleNew], p.Accounts[config.RoleOld]
+	if dstAcct == nil {
+		return errors.New("new account: not signed in (run: gmigrate signin new)")
+	}
+	if srcAcct == nil {
+		return errNotSignedIn
+	}
+	srcOpt, dstOpt, err := clients(ctx, &c, p)
+	if err != nil {
+		return err
+	}
+	src, err := drive.NewService(ctx, srcOpt)
+	if err != nil {
+		return err
+	}
+	dst, err := drive.NewService(ctx, dstOpt)
+	if err != nil {
+		return err
+	}
+	db, err := state.Open(p.Dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	oldEmail, err := driveSignedInAs(ctx, src, config.RoleOld, srcAcct.Email)
+	if err != nil {
+		return err
+	}
+	newEmail, err := driveSignedInAs(ctx, dst, config.RoleNew, dstAcct.Email)
+	if err != nil {
+		return err
+	}
+	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
+		return err
+	}
+	if err := removeLeftoverShares(ctx, p, db, &drivecopy.Copier{Src: src, Dst: dst, DstEmail: newEmail, Shares: noteRemoved{db}}, out); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Syncing Drive: %s -> %s\n", srcAcct.Email, dstAcct.Email)
+	start := time.Now()
+	var mu sync.Mutex
+	last := time.Now()
+	sy := &drivesync.Syncer{
+		Src: src, Dst: dst, DB: db, DstEmail: newEmail, SrcEmail: oldEmail,
+		Opt: drivesync.Options{DstFolder: *folder, Workers: *workers},
+		Progress: func(pr drivesync.Progress) {
+			mu.Lock()
+			defer mu.Unlock()
+			if time.Since(last) < progressEvery {
+				return
+			}
+			last = time.Now()
+			listing := ""
+			if pr.Listing {
+				listing = " (still listing)"
+			}
+			fmt.Fprintf(out, "  %d found%s, %d folders made, %d copied, %d updated, %d already there, %d failed\n",
+				pr.Listed, listing, pr.Folders, pr.Copied, pr.Updated, pr.Already, pr.Failed)
+		},
+	}
+	sum, err := sy.Run(ctx)
+	if sum != nil {
+		fmt.Fprintf(out, "%d files and folders found: %d folders made, %d copied, %d updated, %d already there, %d not copyable, %d failed (took %s)\n",
+			sum.Listed, sum.Folders, sum.Copied, sum.Updated, sum.Already, sum.Skipped, sum.Failed, time.Since(start).Round(time.Second))
+		if sum.Conflicts > 0 {
+			fmt.Fprintf(out, "WARNING: %d files were edited in both accounts and were left as they are in the new one.\n", sum.Conflicts)
+		}
+		if sum.GaveUp > 0 {
+			fmt.Fprintf(out, "%d files failed on every attempt and are no longer retried:\n", sum.GaveUp)
+			printGaveUp(out, db, state.Drive, "file", drivesync.DefaultMaxAttempts)
+		}
+	}
+	if sum != nil && sum.SharesLeft > 0 {
+		fmt.Fprintf(out, "%d temporary shares could not be removed; the next run removes them first.\n", sum.SharesLeft)
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		fmt.Fprintln(out, "Stopped. Run the same command again to carry on where it left off.")
+		return nil
+	case err != nil:
+		return err
+	case sum.Failed > 0:
+		fmt.Fprintln(out, "Run it again to retry the failed files.")
+	}
+	return nil
+}
+
+// noteRemoved lets the copier forget a share in the state once removed.
+type noteRemoved struct{ db *state.DB }
+
+func (n noteRemoved) IntendShare(context.Context, string) error { return nil }
+
+func (n noteRemoved) ShareGranted(context.Context, string, string) error { return nil }
+
+func (n noteRemoved) ShareRemoved(ctx context.Context, fileID string) error {
+	return n.db.ShareRemoved(ctx, fileID)
 }

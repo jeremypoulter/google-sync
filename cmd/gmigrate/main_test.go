@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jeremypoulter/google-sync/internal/config"
+	"github.com/jeremypoulter/google-sync/internal/fakedrive"
 	"github.com/jeremypoulter/google-sync/internal/fakegmail"
 )
 
@@ -58,6 +59,18 @@ func TestSignedInAsChecksTheLiveMailbox(t *testing.T) {
 		t.Fatalf("matching sign-in: %q %v", got, err)
 	}
 	if _, err := signedInAs(ctx, svc, config.RoleNew, "someone@example.com"); err == nil || !strings.Contains(err.Error(), "gmigrate signin new") {
+		t.Fatalf("mismatched sign-in: %v", err)
+	}
+}
+
+func TestDriveSignedInAsChecksTheLiveAccount(t *testing.T) {
+	_, svc := fakedrive.New(t, "me@example.com", "n")
+	ctx := context.Background()
+	got, err := driveSignedInAs(ctx, svc, config.RoleOld, "Me@Example.com")
+	if err != nil || got != "me@example.com" {
+		t.Fatalf("matching sign-in: %q %v", got, err)
+	}
+	if _, err := driveSignedInAs(ctx, svc, config.RoleOld, "other@example.com"); err == nil || !strings.Contains(err.Error(), "gmigrate signin old") {
 		t.Fatalf("mismatched sign-in: %v", err)
 	}
 }

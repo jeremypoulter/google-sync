@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/jeremypoulter/google-sync/internal/browser"
 	"github.com/jeremypoulter/google-sync/internal/config"
 	"github.com/jeremypoulter/google-sync/internal/profile"
+	"github.com/jeremypoulter/google-sync/internal/state"
 	"github.com/jeremypoulter/google-sync/internal/tokenstore"
 )
 
@@ -31,6 +33,7 @@ Usage:
 Commands:
   signin old|new     Sign in to the old Workspace account or the new account
   sync gmail         Copy the whole mailbox; run again to copy what is new
+  sync drive         Copy everything you own in My Drive, with its folders
   status             Show signed-in accounts and which M0 checks have passed
   version            Print the version
 
@@ -95,14 +98,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "sync":
 		if len(args) < 2 {
-			err = usageError("sync needs a service: gmail")
+			err = usageError("sync needs a service: gmail or drive")
 			break
 		}
 		switch args[1] {
 		case "gmail":
 			err = cmdSyncGmail(ctx, args[2:], stdout)
+		case "drive":
+			err = cmdSyncDrive(ctx, args[2:], stdout)
 		default:
-			err = usageError("unknown sync service %q: use gmail", args[1])
+			err = usageError("unknown sync service %q: use gmail or drive", args[1])
 		}
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)
@@ -224,6 +229,11 @@ func cmdSignIn(ctx context.Context, args []string, out io.Writer) error {
 			if mine, _ := p.PendingUnsharesFor(a.Email); len(mine) > 0 {
 				return fmt.Errorf("%s still has a temporary Drive share to remove; sign in as %s and run `spike drive` first, then switch accounts", a.Email, a.Email)
 			}
+			if n, err := sharesLeftBy(p.Dir, a.Email); err != nil {
+				return err
+			} else if n > 0 {
+				return fmt.Errorf("%s still has %d temporary Drive shares to remove; run `gmigrate sync drive` as %s first, then switch accounts", a.Email, n, a.Email)
+			}
 		}
 	}
 	p.ResetChecksForSignIn(role, id.Email)
@@ -296,4 +306,28 @@ func formatAge(d time.Duration) string {
 		return fmt.Sprintf("%.1f days", d.Hours()/24)
 	}
 	return d.Round(time.Minute).String()
+}
+
+// sharesLeftBy counts temporary shares in the sync state made from the given
+// old account that may still be in place.
+func sharesLeftBy(profileDir, email string) (int, error) {
+	if _, err := os.Stat(filepath.Join(profileDir, state.FileName)); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	db, err := state.Open(profileDir)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = db.Close() }()
+	shares, err := db.Shares(context.Background())
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, sh := range shares {
+		if strings.EqualFold(sh.SrcEmail, email) {
+			n++
+		}
+	}
+	return n, nil
 }

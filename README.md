@@ -9,8 +9,9 @@ new), never deletes anything in the new account, and can be re-run any number
 of times to pick up only what changed.
 
 > **Status: milestone M1 in progress.** Headless only so far: the M0 spike
-> commands ([docs/m0-spike.md](docs/m0-spike.md)) and `gmigrate sync gmail`
-> ([docs/sync.md](docs/sync.md)). Drive sync and the wizard GUI follow in M1.
+> commands ([docs/m0-spike.md](docs/m0-spike.md)), `gmigrate sync gmail` and
+> `gmigrate sync drive` ([docs/sync.md](docs/sync.md)). Incremental Drive
+> sync, the storage check and the wizard GUI follow in M1.
 
 ## What it will cover
 

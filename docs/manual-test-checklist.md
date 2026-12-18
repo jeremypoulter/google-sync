@@ -221,6 +221,11 @@ the documented warnings.
         **Sync and verify this before the next item.**
   - [ ] Then edit D02 in **both** accounts and sync again: a warning is shown, the
         TEST-NEW content is left exactly as edited, nothing is overwritten.
+  - [ ] Edit a Google Doc in TEST-OLD **while** `sync drive` is copying it (a
+        large Doc, or start typing right as it starts). The next sync copies
+        it again and TEST-NEW ends with the latest text. Repeat with two quick
+        edits a few seconds apart after the first sync (these may merge into
+        one revision): the next sync still copies the Doc again.
   - [ ] A file renamed and another moved to a different folder: mirrored.
   - [ ] A file deleted: still present in TEST-NEW; reported.
   - [ ] *(M2)* New event, edited event, one instance of C02 cancelled: mirrored.
