@@ -258,6 +258,12 @@ const prefix = "/gmail/v1/users/me/"
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A request whose client gave up while it waited for the lock is not
+	// applied. Otherwise it could land after a later run had already
+	// checked for it, which tests then see as a duplicate.
+	if r.Context().Err() != nil {
+		return
+	}
 	if s.fault != nil {
 		if code, reason := s.fault(r); code != 0 {
 			apiError(w, code, reason)
@@ -415,7 +421,19 @@ func (s *Server) importMsg(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "noBody")
 		return
 	}
-	raw, _ := io.ReadAll(body)
+	raw, err := io.ReadAll(body)
+	if err == nil {
+		// Read to the closing boundary: a cut-off upload has no end.
+		_, err = mr.NextPart()
+		if err == io.EOF {
+			err = nil
+		}
+	}
+	if err != nil {
+		// The upload was cut off (the client gave up); store nothing.
+		apiError(w, http.StatusBadRequest, "incompleteUpload")
+		return
+	}
 	for _, l := range m.LabelIds {
 		if _, ok := s.labels[l]; !ok {
 			apiError(w, http.StatusBadRequest, "invalidLabel "+l)
