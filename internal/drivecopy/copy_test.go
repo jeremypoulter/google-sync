@@ -77,6 +77,9 @@ func (s *fakeSrc) handler() http.Handler {
 		s.unshared = true
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("GET /files/doc1/revisions", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"revisions": []any{map[string]string{"id": "r1", "modifiedTime": "2025-12-31T00:00:00Z"}}})
+	})
 	return mux
 }
 

@@ -41,7 +41,8 @@ type File struct {
 	Perms        []*drive.Permission
 	Content      string
 	CopyDisabled bool
-	Revisions    int // content revisions; Edit adds one
+	Revisions    int       // content revisions; Edit adds one
+	RevTime      time.Time // newest revision's time; Edit moves it
 }
 
 // Server is a fake Drive for one account.
@@ -151,6 +152,7 @@ func (s *Server) Edit(id, content string) {
 	f := s.files[id]
 	f.Content, f.Modified = content, s.tick()
 	f.Revisions++
+	f.RevTime = f.Modified
 	if f.MD5 != "" {
 		f.MD5, f.Size = "md5-"+content, int64(len(content))
 	}
@@ -314,7 +316,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case len(parts) == 3 && parts[2] == "revisions" && r.Method == http.MethodGet:
 			revs := []map[string]string{}
 			for i := 0; i <= f.Revisions; i++ {
-				revs = append(revs, map[string]string{"id": strconv.Itoa(i + 1)})
+				revs = append(revs, map[string]string{"id": strconv.Itoa(i + 1), "modifiedTime": f.RevTime.Format(time.RFC3339Nano)})
 			}
 			writeJSON(w, map[string]any{"revisions": revs})
 		case len(parts) >= 3 && parts[2] == "permissions":

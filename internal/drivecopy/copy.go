@@ -128,8 +128,11 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 	}
 
 	// Google Docs have no md5, so note their newest revision before the
-	// share: sharing moves modifiedTime but does not add a revision, so a
-	// new revision afterwards means someone edited the file mid-copy.
+	// share: sharing moves the file's modifiedTime but not its revisions',
+	// so a different newest revision (or a later time on it, when edits are
+	// merged into it) afterwards means someone edited the file mid-copy.
+	// If it can't be read, revBefore stays empty and the pre-copy time is
+	// kept, so the next run copies the file again rather than miss an edit.
 	var revBefore string
 	if f.Md5Checksum == "" {
 		revBefore, _ = c.latestRevision(ctx, f.Id)
@@ -187,9 +190,9 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 //
 // If the content changed while the copy was being made, the value from before
 // the copy is kept, so the next run sees the edit and copies it. A change is a
-// different md5 for files that have one, or a newer revision for Google Docs
-// (revBefore). If a Doc's revisions could not be read, an edit in those few
-// seconds can't be told apart from the share's own bump.
+// different md5 for files that have one, or a changed newest revision for
+// Google Docs (revBefore, empty if it could not be read, which also keeps the
+// pre-copy time).
 func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBefore, destID string) (string, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -200,9 +203,9 @@ func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBe
 	if before.Md5Checksum != "" && f.Md5Checksum != before.Md5Checksum {
 		return before.ModifiedTime, nil
 	}
-	if before.Md5Checksum == "" && revBefore != "" {
+	if before.Md5Checksum == "" {
 		rev, rerr := c.latestRevision(cctx, before.Id)
-		if rerr != nil || rev != revBefore {
+		if revBefore == "" || rerr != nil || rev != revBefore {
 			return before.ModifiedTime, nil
 		}
 	}
@@ -213,11 +216,12 @@ func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBe
 	return f.ModifiedTime, err
 }
 
-// latestRevision returns the id of the source file's newest revision.
+// latestRevision returns the source file's newest revision as "id@modifiedTime",
+// or an error if there is none.
 func (c *Copier) latestRevision(ctx context.Context, fileID string) (string, error) {
 	var last, page string
 	for {
-		call := c.Src.Revisions.List(fileID).Fields("nextPageToken,revisions(id)").PageSize(1000).Context(ctx)
+		call := c.Src.Revisions.List(fileID).Fields("nextPageToken,revisions(id,modifiedTime)").PageSize(1000).Context(ctx)
 		if page != "" {
 			call = call.PageToken(page)
 		}
@@ -226,9 +230,13 @@ func (c *Copier) latestRevision(ctx context.Context, fileID string) (string, err
 			return "", err
 		}
 		if n := len(list.Revisions); n > 0 {
-			last = list.Revisions[n-1].Id
+			r := list.Revisions[n-1]
+			last = r.Id + "@" + r.ModifiedTime
 		}
 		if list.NextPageToken == "" {
+			if last == "" {
+				return "", fmt.Errorf("no revisions listed for %s", fileID)
+			}
 			return last, nil
 		}
 		page = list.NextPageToken

@@ -397,3 +397,27 @@ func TestFirstErrSkipsCancellation(t *testing.T) {
 		t.Fatalf("got %v, want %v", e.get(), real)
 	}
 }
+
+func TestDocWithUnreadableRevisionsIsCopiedAgain(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.src.AddFile(&fakedrive.File{Name: "Plan", MimeType: "application/vnd.google-apps.document"})
+	e.src.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/revisions") {
+			return http.StatusForbidden, "insufficientFilePermissions"
+		}
+		return 0, ""
+	})
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Copied != 1 {
+		t.Fatalf("first run %+v %v", sum, err)
+	}
+	e.src.SetFault(nil)
+	// Without a revision to compare, an edit mid-copy can't be ruled out,
+	// so the next run copies the Doc again rather than risk missing one.
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 1 {
+		t.Fatalf("second run %+v %v", sum, err)
+	}
+	if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 0 || sum.Copied != 0 {
+		t.Fatalf("third run %+v %v", sum, err)
+	}
+}

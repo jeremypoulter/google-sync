@@ -208,13 +208,13 @@ feed:
 	wg.Wait()
 
 	switch cause := context.Cause(ctx); {
-	case errors.Is(cause, ErrDailyQuota):
+	case errors.Is(cause, ErrDailyQuota), errors.Is(workerErr.get(), ErrDailyQuota):
 		outcome = state.OutcomeInterrupted
 		return sum, ErrDailyQuota
-	case cause != nil && !errors.Is(cause, context.Canceled):
-		return sum, cause
 	case workerErr.get() != nil:
 		return sum, workerErr.get()
+	case cause != nil && !errors.Is(cause, context.Canceled):
+		return sum, cause
 	case ctx.Err() != nil:
 		outcome = state.OutcomeInterrupted
 		return sum, ctx.Err()
