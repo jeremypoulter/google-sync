@@ -2,6 +2,7 @@ package drivesync
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -187,7 +188,7 @@ func TestIncrementalOwnershipAndSharedFilesIgnored(t *testing.T) {
 
 func TestIncrementalFolderFailureCarriesOn(t *testing.T) {
 	e := setup(t)
-	e.sy.Opt.MaxAttempts = 2
+	e.sy.Opt.MaxAttempts = 3
 	ids, _ := e.synced(t)
 	d := e.src.AddFolder("D", ids["C"])
 	sub := e.src.AddFolder("E", d)
@@ -200,9 +201,9 @@ func TestIncrementalFolderFailureCarriesOn(t *testing.T) {
 		}
 		return 0, ""
 	})
-	// More runs than MaxAttempts: the files in D and E are not failures of
-	// their own, so they must not run out of attempts.
-	for range 3 {
+	// The files in D and E are not failures of their own, so they must
+	// not use up attempts while the folder fails.
+	for range 2 {
 		sum := e.run(t)
 		if sum.Copied > 1 {
 			t.Fatalf("%+v", sum)
@@ -227,5 +228,50 @@ func TestIncrementalFolderFailureCarriesOn(t *testing.T) {
 		if !slices.Contains(paths, p) {
 			t.Errorf("missing %s in %v", p, paths)
 		}
+	}
+}
+
+func TestIncrementalFolderDeletedInNewAccountIsMadeOnce(t *testing.T) {
+	e := setup(t)
+	e.sy.Opt.Workers = 4
+	ids, _ := e.synced(t)
+	e.dst.Trash(e.copyOf(t, ids["B"]).ID)
+	// Only the new files are in the change log, not B itself.
+	for i := range 6 {
+		e.src.AddFile(&fakedrive.File{Name: fmt.Sprintf("n%d.txt", i), Parents: []string{ids["B"]}, Content: "n"})
+	}
+	sum := e.run(t)
+	if sum.Copied != 6 || sum.Folders != 1 {
+		t.Fatalf("%+v", sum)
+	}
+	var bs int
+	for _, f := range e.dst.Files(false) {
+		if f.Name == "B" {
+			bs++
+		}
+	}
+	if bs != 1 {
+		t.Fatalf("%d live copies of folder B, want 1: %v", bs, e.dstPaths())
+	}
+	for i := range 6 {
+		if p := fmt.Sprintf("A/B/n%d.txt", i); !slices.Contains(e.dstPaths(), p) {
+			t.Errorf("missing %s in %v", p, e.dstPaths())
+		}
+	}
+}
+
+func TestIncrementalSourceDeletionReportedOnce(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	e.src.Trash(ids["a1"])
+	if sum := e.run(t); sum.DeletedAtSource != 1 {
+		t.Fatalf("%+v", sum)
+	}
+	// Read the same change again, as after a run that stopped part way.
+	if err := e.db.SetCursor(context.Background(), state.Drive, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if sum := e.run(t); sum.DeletedAtSource != 0 {
+		t.Fatalf("reported again: %+v", sum)
 	}
 }

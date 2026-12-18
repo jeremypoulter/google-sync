@@ -331,7 +331,7 @@ func TestSourceEditIsCopiedOnTheNextFullRun(t *testing.T) {
 
 func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
 	e := setup(t)
-	e.sy.Opt.MaxAttempts = 2
+	e.sy.Opt.MaxAttempts = 3
 	ctx := context.Background()
 	folder := e.src.AddFolder("A", "")
 	file := e.src.AddFile(&fakedrive.File{Name: "a.txt", Content: "a", Parents: []string{folder}})
@@ -341,10 +341,13 @@ func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
 		}
 		return 0, ""
 	})
-	for range 3 {
+	for range 2 {
 		if _, err := e.sy.Run(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if it, _ := e.db.Get(ctx, state.Drive, file); it == nil || it.Attempts != 0 {
+		t.Fatalf("file in the missing folder used attempts: %+v", it)
 	}
 	e.dst.SetFault(nil)
 	sum, err := e.sy.Run(ctx)

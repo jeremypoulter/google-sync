@@ -174,9 +174,15 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 		return sum, err
 	}
 
+	interrupted := func(err error) error {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			outcome = state.OutcomeInterrupted
+		}
+		return err
+	}
 	failed, err := s.DB.Failed(ctx, state.Drive, 0)
 	if err != nil {
-		return sum, err
+		return sum, interrupted(err)
 	}
 	for _, it := range failed {
 		if it.Attempts >= maxAttempts {
@@ -184,7 +190,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 		}
 	}
 	if err := s.DB.SetCursor(ctx, state.Drive, next); err != nil {
-		return sum, err
+		return sum, interrupted(err)
 	}
 	outcome = state.OutcomeCompleted
 	w.report(false, true)

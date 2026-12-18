@@ -279,7 +279,7 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 		if sum.Incremental {
 			what = "changed files and folders since the last sync"
 		}
-		fmt.Fprintf(out, "%d %s: %d folders made, %d copied, %d updated, %d already there, %d not copyable, %d failed (took %s)\n",
+		fmt.Fprintf(out, "%d %s: %d folders made, %d copied, %d updated, %d already handled, %d not copyable, %d failed (took %s)\n",
 			sum.Listed, what, sum.Folders, sum.Copied, sum.Updated, sum.Already, sum.Skipped, sum.Failed, time.Since(start).Round(time.Second))
 		if sum.Conflicts > 0 {
 			fmt.Fprintf(out, "WARNING: %d files were edited in both accounts and were left as they are in the new one.\n", sum.Conflicts)

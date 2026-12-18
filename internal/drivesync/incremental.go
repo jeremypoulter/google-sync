@@ -141,6 +141,12 @@ type resolver struct {
 	mu      sync.Mutex
 	dst     map[string]string
 	failed  map[string]bool // folders that could not be made this run
+
+	// folderMu makes finding or creating folder copies one at a time, so
+	// two files in the same new folder cannot both create it. visiting
+	// (under folderMu) catches a folder that is inside itself.
+	folderMu sync.Mutex
+	visiting map[string]bool
 }
 
 func (s *Syncer) newResolver(ctx context.Context, changed map[string]*drive.Change) (*resolver, error) {
@@ -156,7 +162,7 @@ func (s *Syncer) newResolver(ctx context.Context, changed map[string]*drive.Chan
 		}
 		top = d.Id
 	}
-	return &resolver{srcRoot: root.Id, top: top, changed: changed, dst: map[string]string{}, failed: map[string]bool{}}, nil
+	return &resolver{srcRoot: root.Id, top: top, changed: changed, dst: map[string]string{}, failed: map[string]bool{}, visiting: map[string]bool{}}, nil
 }
 
 func (r *resolver) cached(src string) (string, bool) {
@@ -233,10 +239,28 @@ func (r *resolver) set(src, dst string) {
 	r.dst[src] = dst
 }
 
-// dstParent is where a source item's copy belongs. Folders are created on
-// the way if needed (only from the single-threaded folder pass; the file
-// pass finds them recorded).
+// dstParent is where a source item's copy belongs. Folders are found or
+// created on the way if needed, one at a time.
 func (w *worker) dstParent(ctx context.Context, f *drive.File, r *resolver) (string, error) {
+	if len(f.Parents) == 0 || f.Parents[0] == r.srcRoot {
+		return r.top, nil
+	}
+	if d, ok := r.cached(f.Parents[0]); ok {
+		return d, nil
+	}
+	r.folderMu.Lock()
+	defer r.folderMu.Unlock()
+	return w.dstParentLocked(ctx, f, r)
+}
+
+// ensureFolder makes sure a folder's copy exists; see ensureFolderLocked.
+func (w *worker) ensureFolder(ctx context.Context, f *drive.File, r *resolver) (string, error) {
+	r.folderMu.Lock()
+	defer r.folderMu.Unlock()
+	return w.ensureFolderLocked(ctx, f, r)
+}
+
+func (w *worker) dstParentLocked(ctx context.Context, f *drive.File, r *resolver) (string, error) {
 	if len(f.Parents) == 0 || f.Parents[0] == r.srcRoot {
 		return r.top, nil
 	}
@@ -247,8 +271,16 @@ func (w *worker) dstParent(ctx context.Context, f *drive.File, r *resolver) (str
 	it, err := w.s.DB.Get(ctx, state.Drive, p)
 	if err == nil && it.Status == state.StatusDone && it.DstID != "" {
 		if _, inRun := r.changed[p]; !inRun {
-			r.set(p, it.DstID)
-			return it.DstID, nil
+			// Check the copy is still there before putting files in it; a
+			// deleted or trashed one is made again below.
+			cur, gerr := w.s.Dst.Files.Get(it.DstID).Fields("id,trashed").Context(ctx).Do()
+			switch {
+			case gerr == nil && !cur.Trashed:
+				r.set(p, it.DstID)
+				return it.DstID, nil
+			case gerr != nil && !isNotFound(gerr):
+				return "", w.folderAPIErr(fmt.Errorf("reading new Drive: %w", gerr))
+			}
 		}
 	}
 	if err != nil && !errors.Is(err, state.ErrNotFound) {
@@ -269,30 +301,46 @@ func (w *worker) dstParent(ctx context.Context, f *drive.File, r *resolver) (str
 	if pf.MimeType != FolderMime || !pf.OwnedByMe || pf.Trashed {
 		return r.top, nil // a folder we do not copy: put the item at the top
 	}
-	d, err := w.ensureFolder(ctx, pf, r)
+	d, err := w.ensureFolderLocked(ctx, pf, r)
 	if err != nil {
 		return "", w.settleFolder(ctx, pf, r, err)
 	}
 	return d, nil
 }
 
-// ensureFolder makes sure a folder's copy exists, with the source's name
-// and in the right place, and returns its ID. A copy deleted in the new
-// account is created again: folders hold no content of their own.
-func (w *worker) ensureFolder(ctx context.Context, f *drive.File, r *resolver) (string, error) {
+// ensureFolderLocked makes sure a folder's copy exists, with the source's
+// name and in the right place, and returns its ID. A copy deleted in the new
+// account is created again: folders hold no content of their own. The
+// caller holds r.folderMu.
+func (w *worker) ensureFolderLocked(ctx context.Context, f *drive.File, r *resolver) (string, error) {
 	if d, ok := r.cached(f.Id); ok {
 		return d, nil
 	}
 	if r.isFailed(f.Id) {
 		return "", errFolderMissing
 	}
-	parent, err := w.dstParent(ctx, f, r)
+	if r.visiting[f.Id] {
+		return "", &folderError{fmt.Errorf("folder %q is inside itself in the change log; trying again next run", f.Name)}
+	}
+	r.visiting[f.Id] = true
+	defer delete(r.visiting, f.Id)
+	db := w.s.DB
+	it, err := db.Get(ctx, state.Drive, f.Id)
+	if err != nil && !errors.Is(err, state.ErrNotFound) {
+		return "", err
+	}
+	if err == nil && it.Status == state.StatusFailed && it.Attempts >= w.maxAttempts {
+		// Given up on (counted in Summary.GaveUp): don't try it again for
+		// a file inside it, which waits without using its attempts.
+		r.markFailed(f.Id)
+		return "", errFolderMissing
+	}
+	parent, err := w.dstParentLocked(ctx, f, r)
 	if err != nil {
 		return "", err
 	}
-	db := w.s.DB
 	var cur *drive.File
-	it, err := db.Get(ctx, state.Drive, f.Id)
+	it, err = db.Get(ctx, state.Drive, f.Id)
 	switch {
 	case err == nil && it.DstID != "":
 		cur, err = w.s.Dst.Files.Get(it.DstID).Fields(dstFields).Context(ctx).Do()
@@ -402,6 +450,9 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 		// its attempts, once its folder exists.
 		return w.blocked(ctx, f, errFolderMissing.Error())
 	}
+	if errors.Is(err, ErrDailyQuota) {
+		return err
+	}
 	if err != nil {
 		return w.fail(ctx, f, err)
 	}
@@ -418,12 +469,14 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 			return nil
 		}
 		w.deletedDst.Add(1)
-		it.Status, it.LastError = state.StatusSkipped, "deleted in the new account"
-		if err := db.Put(ctx, *it); err != nil {
+		// The warning first: if saving the status then fails, the change is
+		// read again and warned about twice, rather than never.
+		if err := db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventWarning, SrcID: f.Id, Name: f.Name,
+			Detail: "changed in the old account, but its copy was deleted in the new account; left deleted"}); err != nil {
 			return err
 		}
-		return db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventWarning, SrcID: f.Id, Name: f.Name,
-			Detail: "changed in the old account, but its copy was deleted in the new account; left deleted"})
+		it.Status, it.LastError = state.StatusSkipped, "deleted in the new account"
+		return db.Put(ctx, *it)
 	}
 	if err != nil {
 		return w.fail(ctx, f, err)
@@ -502,7 +555,10 @@ func (w *worker) goneAtSource(ctx context.Context, id string, f *drive.File) err
 	if err != nil {
 		return err
 	}
-	if it.Status != state.StatusDone && it.Status != state.StatusConflict {
+	// Anything with a copy, including one whose later update failed; not
+	// a copy already reported as gone (the change can be read twice if a
+	// run stops), nor one deleted in the new account.
+	if it.DstID == "" || it.Status == state.StatusSkipped || it.LastError == goneMarker {
 		return nil
 	}
 	name := ""
@@ -510,9 +566,18 @@ func (w *worker) goneAtSource(ctx context.Context, id string, f *drive.File) err
 		name = f.Name
 	}
 	w.deletedSrc.Add(1)
-	return w.s.DB.AddEvent(ctx, w.runID, state.Event{Kind: state.EventDeleted, SrcID: id, Name: name,
-		Detail: "deleted or trashed in the old account; kept in the new one"})
+	if err := w.s.DB.AddEvent(ctx, w.runID, state.Event{Kind: state.EventDeleted, SrcID: id, Name: name,
+		Detail: "deleted or trashed in the old account; kept in the new one"}); err != nil {
+		return err
+	}
+	// Mark it reported; copying or updating it again clears the mark.
+	it.LastError = goneMarker
+	return w.s.DB.Put(ctx, *it)
 }
+
+// goneMarker in an item's LastError means its deletion at the source was
+// already reported.
+const goneMarker = "deleted or trashed in the old account"
 
 func isNotFound(err error) bool {
 	var gerr *googleapi.Error
