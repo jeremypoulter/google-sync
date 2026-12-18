@@ -275,10 +275,20 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	}
 	sum, err := sy.Run(ctx)
 	if sum != nil {
-		fmt.Fprintf(out, "%d files and folders found: %d folders made, %d copied, %d updated, %d already there, %d not copyable, %d failed (took %s)\n",
-			sum.Listed, sum.Folders, sum.Copied, sum.Updated, sum.Already, sum.Skipped, sum.Failed, time.Since(start).Round(time.Second))
+		what := "files and folders"
+		if sum.Incremental {
+			what = "changed files and folders since the last sync"
+		}
+		fmt.Fprintf(out, "%d %s: %d folders made, %d copied, %d updated, %d already handled, %d not copyable, %d failed (took %s)\n",
+			sum.Listed, what, sum.Folders, sum.Copied, sum.Updated, sum.Already, sum.Skipped, sum.Failed, time.Since(start).Round(time.Second))
 		if sum.Conflicts > 0 {
 			fmt.Fprintf(out, "WARNING: %d files were edited in both accounts and were left as they are in the new one.\n", sum.Conflicts)
+		}
+		if sum.DeletedAtSource > 0 {
+			fmt.Fprintf(out, "%d copied files or folders were deleted or trashed in the old account; they are kept in the new one.\n", sum.DeletedAtSource)
+		}
+		if sum.DeletedAtDest > 0 {
+			fmt.Fprintf(out, "%d files changed in the old account, but you had deleted their copies in the new one; they were left deleted.\n", sum.DeletedAtDest)
 		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d files failed on every attempt and are no longer retried:\n", sum.GaveUp)

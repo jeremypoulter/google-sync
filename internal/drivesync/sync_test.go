@@ -331,7 +331,7 @@ func TestSourceEditIsCopiedOnTheNextFullRun(t *testing.T) {
 
 func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
 	e := setup(t)
-	e.sy.Opt.MaxAttempts = 2
+	e.sy.Opt.MaxAttempts = 3
 	ctx := context.Background()
 	folder := e.src.AddFolder("A", "")
 	file := e.src.AddFile(&fakedrive.File{Name: "a.txt", Content: "a", Parents: []string{folder}})
@@ -341,10 +341,13 @@ func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
 		}
 		return 0, ""
 	})
-	for range 3 {
+	for range 2 {
 		if _, err := e.sy.Run(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if it, _ := e.db.Get(ctx, state.Drive, file); it == nil || it.Attempts != 0 {
+		t.Fatalf("file in the missing folder used attempts: %+v", it)
 	}
 	e.dst.SetFault(nil)
 	sum, err := e.sy.Run(ctx)
@@ -356,7 +359,7 @@ func TestMissingFolderDoesNotUseUpFileAttempts(t *testing.T) {
 	}
 }
 
-func TestEditDuringCopyIsCopiedAgain(t *testing.T) {
+func TestEditDuringCopyEndsWithTheEdit(t *testing.T) {
 	for _, tc := range []struct{ name, mime string }{
 		{"x.txt", ""},
 		{"Plan", "application/vnd.google-apps.document"},
@@ -376,25 +379,24 @@ func TestEditDuringCopyIsCopiedAgain(t *testing.T) {
 				t.Fatalf("first run %+v %v", sum, err)
 			}
 			e.dst.SetFault(nil)
-			if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 1 {
-				t.Fatalf("second run should copy the edit again: %+v %v", sum, err)
+			// A Doc has no md5, so the next run copies it again; a file's
+			// md5 shows its copy already has the edit.
+			if sum, err := e.sy.Run(ctx); err != nil || sum.Copied != 0 {
+				t.Fatalf("second run %+v %v", sum, err)
+			}
+			var live []string
+			for _, f := range e.dst.Files(false) {
+				if f.Name == tc.name {
+					live = append(live, f.Content)
+				}
+			}
+			if len(live) != 1 || live[0] != "v2" {
+				t.Errorf("new account has %v, want [v2]", live)
 			}
 			if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 0 || sum.Copied != 0 {
 				t.Fatalf("third run %+v %v", sum, err)
 			}
 		})
-	}
-}
-
-func TestFirstErrSkipsCancellation(t *testing.T) {
-	var e firstErr
-	e.set(context.Canceled)
-	e.set(fmt.Errorf("reading state: %w", context.Canceled))
-	real := errors.New("saving record failed")
-	e.set(real)
-	e.set(errors.New("later"))
-	if e.get() != real {
-		t.Fatalf("got %v, want %v", e.get(), real)
 	}
 }
 
@@ -419,5 +421,17 @@ func TestDocWithUnreadableRevisionsIsCopiedAgain(t *testing.T) {
 	}
 	if sum, err := e.sy.Run(ctx); err != nil || sum.Updated != 0 || sum.Copied != 0 {
 		t.Fatalf("third run %+v %v", sum, err)
+	}
+}
+
+func TestFirstErrSkipsCancellation(t *testing.T) {
+	var e firstErr
+	e.set(context.Canceled)
+	e.set(fmt.Errorf("reading state: %w", context.Canceled))
+	real := errors.New("saving record failed")
+	e.set(real)
+	e.set(errors.New("later"))
+	if e.get() != real {
+		t.Fatalf("got %v, want %v", e.get(), real)
 	}
 }

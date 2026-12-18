@@ -246,11 +246,11 @@ Run a full sync, then change the source and run again.
 |------------------|---------------------------|
 | Nothing | Zero items copied, zero duplicates, finishes quickly |
 | New email arrives | Copied once |
-| Label added to or removed from an existing email | Label change mirrored, decide and document |
+| Label added to or removed from an existing email | Change mirrored as a difference (labels changed in the new account are kept); moving to Trash or Spam is not mirrored and is reported |
 | Email deleted at source | Not deleted in new account (tool never deletes); reported |
 | New Drive file; file edited | New file copied; edited file updated **only if the copy in the new account has not been modified since it was made**, otherwise skip it and warn (Jeremy's decision, 2026-12-14). The M0 spike skips edited files; M1 must use `srcModified` and the destination's `modifiedTime`. Test both: edit only the source (updated), then edit both (warning, nothing overwritten) |
-| Drive file renamed, moved, deleted | Rename and move mirrored; delete not mirrored, reported |
-| Copy deleted or trashed in the new account | Decide: re-copy or leave alone; document |
+| Drive file renamed, moved, deleted | Rename and move mirrored; delete not mirrored, reported. Renaming a native Google file counts as an edit (fresh copy), since Drive moves its modifiedTime |
+| Copy deleted or trashed in the new account, **then** the source file edited | The sync only notices when the source changes, so edit the source after deleting the copy. Left deleted and reported once (`deleted in the new account`); a second source edit and sync reports nothing new |
 | New event, edited event, deleted event | Mirrored (deletions included, as decided for calendar) |
 | Contact added and edited | Mirrored |
 | Local state deleted (profile SQLite removed) | Next run rebuilds the mapping from the source IDs in the new account and copies nothing twice |
