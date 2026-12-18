@@ -30,6 +30,9 @@ const FileName = "state.db"
 const (
 	Gmail = "gmail"
 	Drive = "drive"
+	// GmailLabel maps old-account label IDs (SrcID) to new-account label
+	// IDs (DstID).
+	GmailLabel = "gmail-label"
 )
 
 // Status of one item.
@@ -235,6 +238,29 @@ func (s *DB) Fail(ctx context.Context, service, srcID string, cause error) (int,
 		 RETURNING attempts`,
 		service, srcID, msg, s.stamp()).Scan(&n)
 	return n, err
+}
+
+// Copied lists items that have a copy in the new account and are still
+// tracked (done, or failed on a later update).
+func (s *DB) Copied(ctx context.Context, service string) ([]Item, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT src_id, dst_id, src_version, dst_version, status, attempts, last_error, updated
+		 FROM items WHERE service = ? AND dst_id != '' AND status IN ('done', 'failed') ORDER BY src_id`, service)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Item
+	for rows.Next() {
+		it := Item{Service: service}
+		var updated int64
+		if err := rows.Scan(&it.SrcID, &it.DstID, &it.SrcVersion, &it.DstVersion, &it.Status, &it.Attempts, &it.LastError, &updated); err != nil {
+			return nil, err
+		}
+		it.Updated = time.UnixMilli(updated)
+		out = append(out, it)
+	}
+	return out, rows.Err()
 }
 
 // Failed lists items whose last attempt failed and that have been tried

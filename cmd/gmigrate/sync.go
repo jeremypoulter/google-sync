@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,7 +62,17 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	defer func() { _ = db.Close() }()
-	if err := db.BindAccounts(ctx, accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew)); err != nil {
+	// Bind the state to the mailboxes the saved sign-ins actually reach,
+	// not only to the addresses recorded in the profile.
+	oldEmail, err := signedInAs(ctx, src, config.RoleOld, accountEmail(p, config.RoleOld))
+	if err != nil {
+		return err
+	}
+	newEmail, err := signedInAs(ctx, dst, config.RoleNew, accountEmail(p, config.RoleNew))
+	if err != nil {
+		return err
+	}
+	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
 		return err
 	}
 	if p.GmailLabelPrefix == nil {
@@ -89,18 +100,34 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 				return
 			}
 			last = time.Now()
-			listing := ""
+			listing, what := "", "messages"
 			if pr.Listing {
 				listing = " (still listing)"
 			}
-			fmt.Fprintf(out, "  %d found%s, %d copied, %d already there, %d failed\n",
-				pr.Listed, listing, pr.Copied, pr.Already, pr.Failed)
+			if pr.Incremental {
+				what = "changed messages"
+			}
+			fmt.Fprintf(out, "  %d %s found%s, %d copied, %d labels updated, %d already there, %d failed\n",
+				pr.Listed, what, listing, pr.Copied, pr.Updated, pr.Already, pr.Failed)
 		},
 	}
 	sum, err := sy.Run(ctx)
 	if sum != nil {
-		fmt.Fprintf(out, "%d messages found: %d copied, %d already there, %d failed (took %s)\n",
-			sum.Listed, sum.Copied, sum.Already, sum.Failed, time.Since(start).Round(time.Second))
+		if sum.HistoryExpired {
+			fmt.Fprintln(out, "Gmail no longer has the change history since the last run, so every message was checked.")
+		}
+		what := "messages"
+		if sum.Incremental {
+			what = "changed messages since the last sync"
+		}
+		fmt.Fprintf(out, "%d %s: %d copied, %d labels updated, %d already there, %d failed (took %s)\n",
+			sum.Listed, what, sum.Copied, sum.Updated, sum.Already, sum.Failed, time.Since(start).Round(time.Second))
+		if sum.DeletedAtSource > 0 {
+			fmt.Fprintf(out, "%d copied messages were deleted or trashed in the old account; they are kept in the new one.\n", sum.DeletedAtSource)
+		}
+		if sum.LabelsPending > 0 {
+			fmt.Fprintf(out, "%d label changes were not applied yet: the new account's sign-in does not allow it.\n", sum.LabelsPending)
+		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
 			printGaveUp(out, db)
@@ -123,6 +150,19 @@ func accountEmail(p *profile.Profile, r config.Role) string {
 		return a.Email
 	}
 	return "(not signed in)"
+}
+
+// signedInAs asks Gmail which mailbox a sign-in reaches and checks that it
+// is the one the profile recorded.
+func signedInAs(ctx context.Context, svc *gmail.Service, r config.Role, saved string) (string, error) {
+	prof, err := svc.Users.GetProfile("me").Context(ctx).Do()
+	if err != nil {
+		return "", fmt.Errorf("checking the %s account's sign-in: %w", r, err)
+	}
+	if !strings.EqualFold(prof.EmailAddress, saved) {
+		return "", fmt.Errorf("the saved sign-in for the %s account reaches %s, but the profile records %s; run \"gmigrate signin %s\" again", r, prof.EmailAddress, saved, r)
+	}
+	return prof.EmailAddress, nil
 }
 
 // printGaveUp lists messages that are no longer retried, with their last

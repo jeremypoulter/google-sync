@@ -73,13 +73,14 @@ var OldScopes = append([]string{
 
 // NewScopes are requested from the consumer (destination) account.
 //
-// gmail.readonly is needed in addition to gmail.insert: duplicate detection
-// searches the destination for the source Message-ID (rfc822msgid:), and
-// messages.list with a query is not allowed under insert/labels alone.
+// gmail.modify covers everything the sync needs: importing messages,
+// creating labels, searching for a Message-ID to avoid duplicates, and
+// changing labels on copies when they change in the old account. (M0 asked
+// for gmail.insert, gmail.labels and gmail.readonly, which cannot change
+// labels on an existing message; an account signed in with those must sign
+// in again.) It cannot delete messages permanently.
 var NewScopes = append([]string{
-	"https://www.googleapis.com/auth/gmail.insert",
-	"https://www.googleapis.com/auth/gmail.labels",
-	"https://www.googleapis.com/auth/gmail.readonly",
+	"https://www.googleapis.com/auth/gmail.modify",
 	"https://www.googleapis.com/auth/drive",
 	"https://www.googleapis.com/auth/calendar",
 	"https://www.googleapis.com/auth/contacts",

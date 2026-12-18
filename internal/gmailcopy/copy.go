@@ -25,6 +25,14 @@ type Options struct {
 	LabelPrefix string
 }
 
+// LabelStore remembers which new-account label each old-account user label
+// was copied to, so that a label later deleted in the old account can still
+// be removed from copies.
+type LabelStore interface {
+	LabelDest(ctx context.Context, srcLabelID string) (dstLabelID string, ok bool, err error)
+	SetLabelDest(ctx context.Context, srcLabelID, dstLabelID string) error
+}
+
 // Result reports what happened to one message.
 type Result struct {
 	SourceID  string
@@ -46,6 +54,11 @@ type Copier struct {
 	idLocks   sync.Map                // Message-ID -> *sync.Mutex
 	srcLabels map[string]*gmail.Label // id -> label
 	dstByName map[string]string       // name -> id
+	dstIDs    map[string]bool         // destination label IDs that exist
+	stored    map[string]string       // source label id -> dest id saved in Labels
+
+	// Labels, if set, keeps the label mapping between runs.
+	Labels LabelStore
 }
 
 // systemLabels exist with the same IDs in every mailbox and can be set on
@@ -87,7 +100,7 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 		}
 	}
 
-	labelIDs, names, err := c.mapLabels(ctx, msg.LabelIds)
+	labelIDs, names, err := c.mapLabels(ctx, msg.LabelIds, true)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +121,31 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 	return res, nil
 }
 
+// ModifyLabels adds and removes labels on a message in the new account.
+// add and remove are source label IDs; user labels are mapped by name (with
+// the prefix) and created when added. A removed label that does not exist in
+// the new account is ignored.
+func (c *Copier) ModifyLabels(ctx context.Context, dstID string, add, remove []string) error {
+	addIDs, _, err := c.mapLabels(ctx, add, true)
+	if err != nil {
+		return err
+	}
+	removeIDs, _, err := c.mapLabels(ctx, remove, false)
+	if err != nil {
+		return err
+	}
+	if len(addIDs) == 0 && len(removeIDs) == 0 {
+		return nil
+	}
+	_, err = c.Dst.Users.Messages.Modify("me", dstID, &gmail.ModifyMessageRequest{
+		AddLabelIds: addIDs, RemoveLabelIds: removeIDs,
+	}).Context(ctx).Do()
+	if err != nil {
+		return fmt.Errorf("updating labels on %s: %w", dstID, err)
+	}
+	return nil
+}
+
 // findByMessageID returns the destination ID of a message with this
 // Message-ID, or "" if there is none.
 func (c *Copier) findByMessageID(ctx context.Context, messageID string) (string, error) {
@@ -126,8 +164,9 @@ func (c *Copier) findByMessageID(ctx context.Context, messageID string) (string,
 }
 
 // mapLabels turns source label IDs into destination label IDs, creating user
-// labels in the destination as needed.
-func (c *Copier) mapLabels(ctx context.Context, srcIDs []string) (ids, names []string, err error) {
+// labels in the destination as needed if create is set (otherwise missing
+// ones are left out).
+func (c *Copier) mapLabels(ctx context.Context, srcIDs []string, create bool) (ids, names []string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.loadLabels(ctx); err != nil {
@@ -140,11 +179,35 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string) (ids, names []s
 			continue
 		}
 		l, ok := c.srcLabels[id]
+		if (ok && l.Type != "system") || (!ok && !create) {
+			// Label IDs never change but names can, and a label may since
+			// have been deleted in the old account: prefer the mapping
+			// remembered when it was first copied.
+			dstID, found, err := c.rememberedLabel(ctx, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			if found && c.dstIDs[dstID] {
+				ids = append(ids, dstID)
+				if ok {
+					names = append(names, c.Opt.LabelPrefix+l.Name)
+				} else {
+					names = append(names, dstID)
+				}
+				continue
+			}
+			if !ok {
+				continue
+			}
+		}
 		if !ok || l.Type == "system" {
 			continue // DRAFT, CHAT, or an unknown system label
 		}
 		name := c.Opt.LabelPrefix + l.Name
 		dstID, ok := c.dstByName[name]
+		if !ok && !create {
+			continue
+		}
 		if !ok {
 			created, err := c.Dst.Users.Labels.Create("me", &gmail.Label{
 				Name:                  name,
@@ -156,11 +219,35 @@ func (c *Copier) mapLabels(ctx context.Context, srcIDs []string) (ids, names []s
 			}
 			dstID = created.Id
 			c.dstByName[name] = dstID
+			c.dstIDs[dstID] = true
+		}
+		if c.Labels != nil && c.stored[id] != dstID {
+			if err := c.Labels.SetLabelDest(ctx, id, dstID); err != nil {
+				return nil, nil, err
+			}
+			c.stored[id] = dstID
 		}
 		ids = append(ids, dstID)
 		names = append(names, name)
 	}
 	return ids, names, nil
+}
+
+// rememberedLabel returns the saved destination label for a source label.
+// The caller holds c.mu.
+func (c *Copier) rememberedLabel(ctx context.Context, srcID string) (string, bool, error) {
+	if c.Labels == nil {
+		return "", false, nil
+	}
+	if d, ok := c.stored[srcID]; ok {
+		return d, true, nil
+	}
+	d, found, err := c.Labels.LabelDest(ctx, srcID)
+	if err != nil || !found {
+		return "", false, err
+	}
+	c.stored[srcID] = d
+	return d, true, nil
 }
 
 func (c *Copier) loadLabels(ctx context.Context) error {
@@ -179,9 +266,10 @@ func (c *Copier) loadLabels(ctx context.Context) error {
 	for _, l := range src.Labels {
 		c.srcLabels[l.Id] = l
 	}
-	c.dstByName = map[string]string{}
+	c.dstByName, c.dstIDs, c.stored = map[string]string{}, map[string]bool{}, map[string]string{}
 	for _, l := range dst.Labels {
 		c.dstByName[l.Name] = l.Id
+		c.dstIDs[l.Id] = true
 	}
 	return nil
 }

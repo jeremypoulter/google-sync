@@ -5,6 +5,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/jeremypoulter/google-sync/internal/config"
+	"github.com/jeremypoulter/google-sync/internal/fakegmail"
 )
 
 func TestHelpAndUsageErrors(t *testing.T) {
@@ -44,5 +47,17 @@ func TestSignInWithoutClient(t *testing.T) {
 	code := run(context.Background(), []string{"signin", "old", "--data-dir", t.TempDir()}, &out, &errOut)
 	if code != 1 || !strings.Contains(errOut.String(), "no OAuth client") {
 		t.Fatalf("code %d, stderr %q", code, errOut.String())
+	}
+}
+
+func TestSignedInAsChecksTheLiveMailbox(t *testing.T) {
+	_, svc := fakegmail.New(t)
+	ctx := context.Background()
+	got, err := signedInAs(ctx, svc, config.RoleNew, "ME@example.com")
+	if err != nil || got != "me@example.com" {
+		t.Fatalf("matching sign-in: %q %v", got, err)
+	}
+	if _, err := signedInAs(ctx, svc, config.RoleNew, "someone@example.com"); err == nil || !strings.Contains(err.Error(), "gmigrate signin new") {
+		t.Fatalf("mismatched sign-in: %v", err)
 	}
 }

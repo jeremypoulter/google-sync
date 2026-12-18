@@ -34,19 +34,26 @@ type Message struct {
 
 // Server is a fake mailbox.
 type Server struct {
-	mu       sync.Mutex
-	msgs     map[string]*Message
-	order    []string // insertion order; listed newest first
-	labels   map[string]*gmail.Label
-	nextID   int
-	history  uint64
-	Imported []string // IDs created by messages.import, in order
+	mu      sync.Mutex
+	msgs    map[string]*Message
+	order   []string // insertion order; listed newest first
+	labels  map[string]*gmail.Label
+	nextID  int
+	history uint64
+	records []*gmail.History
+	// oldestHistory is the first history ID still kept; asking for history
+	// from before it gets a 404, as Gmail does after about a week.
+	oldestHistory uint64
+	Imported      []string // IDs created by messages.import, in order
+	Modified      int      // messages.modify calls
 
-	// Fault, if set, is asked before each request; a non-zero status makes
-	// the server answer with that status and reason instead.
-	Fault func(r *http.Request) (status int, reason string)
+	fault func(r *http.Request) (status int, reason string)
 	// PageSize caps list pages (default: maxResults from the request).
 	PageSize int
+	// SparseHistory leaves labels out of messageAdded history records, as
+	// Gmail may.
+	SparseHistory bool
+	labelSeq      int
 }
 
 // New starts a fake server and returns it with a client service for it.
@@ -80,6 +87,15 @@ func Raw(messageID, subject string) []byte {
 	return []byte(b.String())
 }
 
+// SetFault installs a function asked before each request; a non-zero status
+// makes the server answer with that status and reason instead. nil removes
+// it. The function runs with the server locked.
+func (s *Server) SetFault(f func(r *http.Request) (status int, reason string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fault = f
+}
+
 // Add stores a message and returns its ID.
 func (s *Server) Add(raw []byte, labels ...string) string {
 	s.mu.Lock()
@@ -92,8 +108,79 @@ func (s *Server) add(raw []byte, labels []string) string {
 	id := fmt.Sprintf("m%04d", s.nextID)
 	s.msgs[id] = &Message{ID: id, Raw: raw, Labels: slices.Clone(labels)}
 	s.order = append(s.order, id)
-	s.history++
+	ref := &gmail.Message{Id: id, LabelIds: slices.Clone(labels)}
+	if s.SparseHistory {
+		ref.LabelIds = nil
+	}
+	s.record(&gmail.History{MessagesAdded: []*gmail.HistoryMessageAdded{{Message: ref}}})
 	return id
+}
+
+func (s *Server) record(h *gmail.History) {
+	s.history++
+	h.Id = s.history
+	s.records = append(s.records, h)
+}
+
+// SetLabels adds and removes labels on a message, recording history.
+func (s *Server) SetLabels(id string, add, remove []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modify(id, add, remove)
+}
+
+func (s *Server) modify(id string, add, remove []string) bool {
+	m, ok := s.msgs[id]
+	if !ok {
+		return false
+	}
+	ref := &gmail.Message{Id: id}
+	var added, removed []string
+	for _, l := range add {
+		if !slices.Contains(m.Labels, l) {
+			m.Labels = append(m.Labels, l)
+			added = append(added, l)
+		}
+	}
+	for _, l := range remove {
+		if i := slices.Index(m.Labels, l); i >= 0 {
+			m.Labels = slices.Delete(m.Labels, i, i+1)
+			removed = append(removed, l)
+		}
+	}
+	if len(added) > 0 {
+		s.record(&gmail.History{LabelsAdded: []*gmail.HistoryLabelAdded{{Message: ref, LabelIds: added}}})
+	}
+	if len(removed) > 0 {
+		s.record(&gmail.History{LabelsRemoved: []*gmail.HistoryLabelRemoved{{Message: ref, LabelIds: removed}}})
+	}
+	return true
+}
+
+// Delete removes a message for good, recording history.
+func (s *Server) Delete(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.msgs, id)
+	s.record(&gmail.History{MessagesDeleted: []*gmail.HistoryMessageDeleted{{Message: &gmail.Message{Id: id}}}})
+}
+
+// ExpireHistory forgets all history so far, as Gmail does after a while.
+func (s *Server) ExpireHistory() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = nil
+	s.oldestHistory = s.history + 1
+}
+
+// Labels returns a message's current label IDs.
+func (s *Server) Labels(id string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m, ok := s.msgs[id]; ok {
+		return slices.Clone(m.Labels)
+	}
+	return nil
 }
 
 // AddLabel creates a user label and returns its ID.
@@ -104,9 +191,29 @@ func (s *Server) AddLabel(name string) string {
 }
 
 func (s *Server) addLabel(name string) string {
-	id := fmt.Sprintf("Label_%d", len(s.labels)+1)
+	s.labelSeq++
+	id := fmt.Sprintf("Label_%d", s.labelSeq)
 	s.labels[id] = &gmail.Label{Id: id, Name: name, Type: "user"}
 	return id
+}
+
+// RenameLabel changes a label's name; its ID stays the same.
+func (s *Server) RenameLabel(id, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.labels[id]; ok {
+		l.Name = name
+	}
+}
+
+// DeleteLabel deletes a user label and takes it off every message.
+func (s *Server) DeleteLabel(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.labels, id)
+	for _, mid := range s.order {
+		s.modify(mid, nil, []string{id})
+	}
 }
 
 // Messages returns a copy of every stored message, oldest first.
@@ -149,14 +256,14 @@ const prefix = "/gmail/v1/users/me/"
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.Fault != nil {
-		if code, reason := s.Fault(r); code != 0 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fault != nil {
+		if code, reason := s.fault(r); code != 0 {
 			apiError(w, code, reason)
 			return
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	path := r.URL.Path
 	switch {
 	case r.Method == http.MethodGet && path == prefix+"profile":
@@ -178,6 +285,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		id := s.addLabel(l.Name)
 		writeJSON(w, s.labels[id])
+	case r.Method == http.MethodGet && path == prefix+"history":
+		s.historyList(w, r)
+	case r.Method == http.MethodPost && strings.HasPrefix(path, prefix+"messages/") && strings.HasSuffix(path, "/modify"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, prefix+"messages/"), "/modify")
+		var req gmail.ModifyMessageRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !s.modify(id, req.AddLabelIds, req.RemoveLabelIds) {
+			apiError(w, http.StatusNotFound, "notFound")
+			return
+		}
+		s.Modified++
+		writeJSON(w, map[string]any{"id": id, "labelIds": s.msgs[id].Labels})
 	case r.Method == http.MethodGet && path == prefix+"messages":
 		s.list(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, prefix+"messages/"):
@@ -239,6 +358,39 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 		out["messages"] = page
 	}
 	if end < len(ids) {
+		out["nextPageToken"] = strconv.Itoa(end)
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) historyList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	start, err := strconv.ParseUint(q.Get("startHistoryId"), 10, 64)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "invalidArgument")
+		return
+	}
+	if start+1 < s.oldestHistory {
+		apiError(w, http.StatusNotFound, "notFound")
+		return
+	}
+	var recs []*gmail.History
+	for _, h := range s.records {
+		if h.Id > start {
+			recs = append(recs, h)
+		}
+	}
+	size := 100
+	if s.PageSize > 0 {
+		size = s.PageSize
+	}
+	from, _ := strconv.Atoi(q.Get("pageToken"))
+	end := min(from+size, len(recs))
+	out := map[string]any{"historyId": strconv.FormatUint(s.history, 10)}
+	if end > from {
+		out["history"] = recs[from:end]
+	}
+	if end < len(recs) {
 		out["nextPageToken"] = strconv.Itoa(end)
 	}
 	writeJSON(w, out)
