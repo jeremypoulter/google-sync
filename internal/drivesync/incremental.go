@@ -449,11 +449,8 @@ func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcMo
 		return "", w.quotaOr(fmt.Errorf("updating %q in the new account: %w", name, err))
 	}
 	if srcModified != "" && !editedMeanwhile(cur, after) {
-		if _, err := w.s.Dst.Files.Update(cur.Id, &drive.File{
-			ModifiedTime:  srcModified,
-			AppProperties: map[string]string{drivecopy.PropSrcModified: srcModified},
-		}).Fields("id").Context(ctx).Do(); err != nil {
-			return "", w.quotaOr(fmt.Errorf("recording %q as up to date in the new account: %w", name, err))
+		if err := w.recordClean(ctx, after, name, srcModified); err != nil {
+			return "", err
 		}
 	}
 	return joinWords(what), nil
@@ -487,14 +484,67 @@ func (w *worker) settlePending(ctx context.Context, cur *drive.File) error {
 	if err != nil || v != cur.Version || cur.ModifiedTime != srcModified {
 		return nil
 	}
-	if _, err := w.s.Dst.Files.Update(cur.Id, &drive.File{
-		ModifiedTime:  srcModified,
-		AppProperties: map[string]string{drivecopy.PropSrcModified: srcModified},
-	}).Fields("id").Context(ctx).Do(); err != nil {
-		return w.quotaOr(fmt.Errorf("recording %q as up to date in the new account: %w", cur.Name, err))
+	if err := w.recordClean(ctx, cur, cur.Name, srcModified); err != nil {
+		return err
 	}
 	cur.AppProperties[drivecopy.PropSrcModified] = srcModified
 	return nil
+}
+
+// recordClean records a copy, last seen as prev, as up to date with
+// srcModified. Drive has no conditional update, so the update's answer is
+// checked: if the copy was edited just before it (another md5, or a version
+// moved by more than this update), the copy is marked as edited again.
+func (w *worker) recordClean(ctx context.Context, prev *drive.File, name, srcModified string) error {
+	after, err := w.s.Dst.Files.Update(prev.Id, &drive.File{
+		ModifiedTime:  srcModified,
+		AppProperties: map[string]string{drivecopy.PropSrcModified: srcModified},
+	}).Fields("id,md5Checksum,version").Context(ctx).Do()
+	if err != nil {
+		// Not applied, or applied unseen: the pending mark stays, or the
+		// retry's settlePending checks the version again.
+		return w.quotaOr(fmt.Errorf("recording %q as up to date in the new account: %w", name, err))
+	}
+	if editedMeanwhile(prev, after) {
+		return w.markEdited(ctx, prev.Id, name, srcModified)
+	}
+	return nil
+}
+
+// editedMark starts srcModified on a copy found edited while it was being
+// recorded as up to date; it never equals a modifiedTime.
+const editedMark = "edited-"
+
+// dstEdited in an item's DstVersion means its copy was edited but marking
+// it so in the new account failed; the mark is tried again before
+// anything else is done with the copy.
+const dstEdited = "edited"
+
+// errMarkFailed means a copy is known to be edited but could not be marked.
+var errMarkFailed = errors.New("could not mark the copy as edited")
+
+// markEdited sets srcModified apart from the copy's modifiedTime, so the copy
+// counts as edited. It changes nothing else, so it is safe whatever
+// happens to the copy at the same time.
+func (w *worker) markEdited(ctx context.Context, id, name, srcModified string) error {
+	if _, err := w.s.Dst.Files.Update(id, &drive.File{
+		AppProperties: map[string]string{drivecopy.PropSrcModified: editedMark + srcModified},
+	}).Fields("id").Context(ctx).Do(); err != nil {
+		return fmt.Errorf("%w %q in the new account: %w", errMarkFailed, name, w.quotaOr(err))
+	}
+	return nil
+}
+
+// failCopy records a failure on an item with a copy, keeping in the state
+// that the copy is edited if marking it in the new account failed.
+func (w *worker) failCopy(ctx context.Context, f *drive.File, it *state.Item, err error) error {
+	if errors.Is(err, errMarkFailed) && it.DstVersion != dstEdited {
+		it.DstVersion = dstEdited
+		if perr := w.s.DB.Put(ctx, *it); perr != nil {
+			return perr
+		}
+	}
+	return w.fail(ctx, f, err)
 }
 
 // editedMeanwhile reports whether the copy changed between reading before
@@ -560,8 +610,22 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 	if err != nil {
 		return w.fail(ctx, f, err)
 	}
+	if it.DstVersion == dstEdited {
+		// Known edited, but the mark in the new account failed last time.
+		if err := w.markEdited(ctx, cur.Id, cur.Name, cur.AppProperties[drivecopy.PropSrcModified]); err != nil {
+			return w.failCopy(ctx, f, it, err)
+		}
+		if cur.AppProperties == nil {
+			cur.AppProperties = map[string]string{}
+		}
+		cur.AppProperties[drivecopy.PropSrcModified] = editedMark + cur.AppProperties[drivecopy.PropSrcModified]
+		it.DstVersion = ""
+		if err := db.Put(ctx, *it); err != nil {
+			return err
+		}
+	}
 	if err := w.settlePending(ctx, cur); err != nil {
-		return w.fail(ctx, f, err)
+		return w.failCopy(ctx, f, it, err)
 	}
 
 	// Same content as the copy, or as the source was when last synced
@@ -592,7 +656,7 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 	}
 	what, err := w.place(ctx, cur, f.Name, parent, stamp, f.Md5Checksum)
 	if err != nil {
-		return w.fail(ctx, f, err)
+		return w.failCopy(ctx, f, it, err)
 	}
 	it.SrcVersion, it.Status, it.LastError = f.ModifiedTime, state.StatusDone, ""
 	if err := db.Put(ctx, *it); err != nil {

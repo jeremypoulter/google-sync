@@ -523,3 +523,52 @@ func TestIncrementalSourceRevertedAfterFailedChecksumRecord(t *testing.T) {
 		t.Fatalf("copy has %q after the source went back to v1", got)
 	}
 }
+
+// TestIncrementalEditJustBeforeCleanRecordStillCounts edits the copy right
+// before each update that records it as up to date: the edit must survive
+// a later source edit, also when marking it the first time fails.
+func TestIncrementalEditJustBeforeCleanRecordStillCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// fault answers the n-th update to the copy (from 1); edit makes the
+		// person's edit land just before it.
+		fault func(n int) (edit bool, fail bool)
+		runs  int
+	}{
+		{"place", func(n int) (bool, bool) { return n == 2, false }, 1},
+		{"settlePending", func(n int) (bool, bool) { return n == 3, n == 2 }, 2},
+		{"mark fails", func(n int) (bool, bool) { return n == 2, n == 3 }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			e.sy.Opt.MaxAttempts = 5
+			ids, _ := e.synced(t)
+			cp := e.copyOf(t, ids["b1"])
+			e.src.Move(ids["b1"], ids["A"])
+			n := 0
+			e.dst.SetFault(func(r *http.Request) (int, string) {
+				if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/"+cp.ID) {
+					n++
+					edit, fail := tc.fault(n)
+					if edit {
+						e.dst.EditLocked(cp.ID, "edited in new")
+					}
+					if fail {
+						return http.StatusBadRequest, "invalid"
+					}
+				}
+				return 0, ""
+			})
+			for range tc.runs {
+				e.run(t)
+			}
+			e.dst.SetFault(nil)
+			e.src.Edit(ids["b1"], "edited in old")
+			e.run(t)
+			e.run(t)
+			if got := e.dst.Get(cp.ID); got.Content != "edited in new" || got.Trashed {
+				t.Fatalf("edit made in the new account was overwritten: %+v", got)
+			}
+		})
+	}
+}
