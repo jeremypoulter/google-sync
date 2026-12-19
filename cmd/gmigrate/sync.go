@@ -82,6 +82,9 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
 		return err
 	}
+	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Gmail, *skipSpace, out); err != nil {
+		return err
+	}
 	if p.GmailLabelPrefix == nil {
 		// Fix the prefix before anything is copied with it, so even a crash
 		// mid-run cannot leave labels under two prefixes.
@@ -89,9 +92,6 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		if err := p.Save(); err != nil {
 			return err
 		}
-	}
-	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Gmail, *skipSpace, out); err != nil {
-		return err
 	}
 
 	fmt.Fprintf(out, "Syncing Gmail: %s -> %s\n", accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew))
@@ -438,10 +438,16 @@ func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Old account (%s):\n", orName(sp.OldEmail, accountEmail(p, config.RoleOld)))
+	printSpace(out, sp, accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew))
+	return nil
+}
+
+// printSpace prints what gmigrate check found.
+func printSpace(out io.Writer, sp *preflight.Space, oldName, newName string) {
+	fmt.Fprintf(out, "Old account (%s):\n", orName(sp.OldEmail, oldName))
 	fmt.Fprintf(out, "  Drive:           %s\n", preflight.Bytes(sp.OldDrive))
 	fmt.Fprintf(out, "  Gmail (+Photos): up to %s (in a Workspace organisation this can include other people's use)\n", preflight.Bytes(sp.OldOther))
-	fmt.Fprintf(out, "New account (%s):\n", orName(sp.NewEmail, accountEmail(p, config.RoleNew)))
+	fmt.Fprintf(out, "New account (%s):\n", orName(sp.NewEmail, newName))
 	if sp.NewUnlimited {
 		fmt.Fprintf(out, "  %s used, no storage limit reported\n", preflight.Bytes(sp.NewUsage))
 	} else {
@@ -450,11 +456,12 @@ func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
 	switch {
 	case sp.Fits(true, true):
 		fmt.Fprintln(out, "Everything should fit.")
-	case sp.Fits(true, false) || sp.Fits(false, true):
-		fmt.Fprintln(out, "Gmail and Drive together will NOT fit; one of them alone would. Free up space or add Google One storage.")
+	case sp.SurelyTooBig(true):
+		fmt.Fprintln(out, "Drive alone will NOT fit. Free up space in the old account or add Google One storage to the new one.")
 	default:
-		fmt.Fprintln(out, "This will NOT fit. Free up space in the old account or add Google One storage to the new one.")
+		// Only the Gmail figure, an upper bound, is over the free space.
+		fmt.Fprintln(out, "Drive fits, but Gmail might not: Google's Gmail figure is an upper bound, so it may still fit. "+
+			"If the new account fills up, the sync stops and says so.")
 	}
 	fmt.Fprintln(out, "Copies of Google Docs, Sheets and Slides use storage in the new account, even old ones that did not count in the old account. Photos are counted here but not copied until M3.")
-	return nil
 }
