@@ -510,6 +510,13 @@ func (w *worker) file(ctx context.Context, f *drive.File, t *tree) error {
 	return w.record(ctx, f, res)
 }
 
+func joinDetail(a, b string) string {
+	if b == "" {
+		return a
+	}
+	return a + "; " + b
+}
+
 // record stores a copy result and adds its report line.
 func (w *worker) record(ctx context.Context, f *drive.File, res *drivecopy.Result) error {
 	item := state.Item{Service: state.Drive, SrcID: f.Id, DstID: res.DestID, SrcVersion: res.SrcModified, Status: state.StatusDone}
@@ -527,7 +534,7 @@ func (w *worker) record(ctx context.Context, f *drive.File, res *drivecopy.Resul
 		w.updated.Add(1)
 	default:
 		if res.Fallback {
-			ev.Detail = "copied by download and upload"
+			ev.Detail = joinDetail("copied by download and upload", res.Warning)
 		}
 		w.copied.Add(1)
 	}

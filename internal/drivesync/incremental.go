@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -410,11 +412,13 @@ func (w *worker) ensureFolderLocked(ctx context.Context, f *drive.File, r *resol
 // update, so an untouched copy still counts as untouched. It returns a
 // description of what changed, or "".
 //
-// Drive has no conditional update, so if srcModified is set and the copy
-// turns out to have changed between reading cur and this update (another
-// md5, or for Google Docs a version that moved by more than this update),
-// srcModified is set apart from modifiedTime again, so the edit still
-// counts: a later source edit reports a conflict instead of replacing it.
+// Drive has no conditional update, so when srcModified is set the update
+// first records it as pending (see pendingMark), which counts as edited.
+// Only if the copy did not change between reading cur and that update
+// (same md5, or for Google Docs a version moved by just this update) is a
+// second update made to record it clean. If that second update fails, the
+// item is tried again and settlePending finishes it; if the copy was
+// edited, the pending mark never matches and the edit still counts.
 func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcModified, srcMD5 string) (string, error) {
 	var what []string
 	patch := &drive.File{}
@@ -435,7 +439,7 @@ func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcMo
 	}
 	if srcModified != "" {
 		patch.ModifiedTime = srcModified
-		patch.AppProperties = map[string]string{drivecopy.PropSrcModified: srcModified}
+		patch.AppProperties = map[string]string{drivecopy.PropSrcModified: pendingStamp(srcModified, cur.Version+1)}
 		if srcMD5 != "" {
 			patch.AppProperties[drivecopy.PropSrcMD5] = srcMD5
 		}
@@ -444,19 +448,54 @@ func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcMo
 	if err != nil {
 		return "", w.quotaOr(fmt.Errorf("updating %q in the new account: %w", name, err))
 	}
-	if srcModified != "" && editedMeanwhile(cur, after) {
+	if srcModified != "" && !editedMeanwhile(cur, after) {
 		if _, err := w.s.Dst.Files.Update(cur.Id, &drive.File{
-			AppProperties: map[string]string{drivecopy.PropSrcModified: editedMark + srcModified},
+			ModifiedTime:  srcModified,
+			AppProperties: map[string]string{drivecopy.PropSrcModified: srcModified},
 		}).Fields("id").Context(ctx).Do(); err != nil {
-			return "", w.quotaOr(fmt.Errorf("marking %q as edited in the new account: %w", name, err))
+			return "", w.quotaOr(fmt.Errorf("recording %q as up to date in the new account: %w", name, err))
 		}
 	}
 	return joinWords(what), nil
 }
 
-// editedMark prefixes srcModified on a copy found edited while it was being
-// updated; it never equals a modifiedTime, so the copy counts as edited.
-const editedMark = "edited-"
+// pendingMark starts srcModified on a copy while place updates it:
+// "pending-<srcModified>@<version>", where version is the copy's version
+// once that update alone has been applied. It never equals a modifiedTime,
+// so the copy counts as edited, unless settlePending finds the copy still
+// at that version and time, which means nothing else touched it.
+const pendingMark = "pending-"
+
+func pendingStamp(srcModified string, version int64) string {
+	return pendingMark + srcModified + "@" + strconv.FormatInt(version, 10)
+}
+
+// settlePending records a copy left pending by an interrupted place as up
+// to date if nothing else changed it since; otherwise the mark stays and
+// the copy counts as edited.
+func (w *worker) settlePending(ctx context.Context, cur *drive.File) error {
+	rest, ok := strings.CutPrefix(cur.AppProperties[drivecopy.PropSrcModified], pendingMark)
+	if !ok {
+		return nil
+	}
+	at := strings.LastIndexByte(rest, '@')
+	if at < 0 {
+		return nil
+	}
+	srcModified := rest[:at]
+	v, err := strconv.ParseInt(rest[at+1:], 10, 64)
+	if err != nil || v != cur.Version || cur.ModifiedTime != srcModified {
+		return nil
+	}
+	if _, err := w.s.Dst.Files.Update(cur.Id, &drive.File{
+		ModifiedTime:  srcModified,
+		AppProperties: map[string]string{drivecopy.PropSrcModified: srcModified},
+	}).Fields("id").Context(ctx).Do(); err != nil {
+		return w.quotaOr(fmt.Errorf("recording %q as up to date in the new account: %w", cur.Name, err))
+	}
+	cur.AppProperties[drivecopy.PropSrcModified] = srcModified
+	return nil
+}
 
 // editedMeanwhile reports whether the copy changed between reading before
 // and the update that returned after.
@@ -519,6 +558,9 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 		return w.leftDeleted(ctx, f, it)
 	}
 	if err != nil {
+		return w.fail(ctx, f, err)
+	}
+	if err := w.settlePending(ctx, cur); err != nil {
 		return w.fail(ctx, f, err)
 	}
 

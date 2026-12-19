@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +65,9 @@ type Server struct {
 	PageSize int
 	// Copies counts successful files.copy calls.
 	Copies int
+
+	client *http.Client
+	conns  atomic.Int64 // open server-side connections
 }
 
 // New starts a fake server for an account and returns it with a service.
@@ -77,13 +82,40 @@ func New(t testing.TB, email, idPrefix string) (*Server, *drive.Service) {
 	root := &File{ID: idPrefix + "root", Name: "My Drive", MimeType: FolderMime}
 	s.files["root"] = root
 	s.files[root.ID] = root
-	srv := httptest.NewServer(s)
+	srv := httptest.NewUnstartedServer(s)
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			s.conns.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			s.conns.Add(-1)
+		}
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
+	s.client = srv.Client()
 	svc, err := drive.NewService(context.Background(), option.WithHTTPClient(srv.Client()), option.WithEndpoint(srv.URL+"/"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s, svc
+}
+
+// Settle waits until every request a client has sent, including ones it
+// gave up on, has been handled or dropped. A cancelled run can leave a
+// request still on its way to the server; without this it could land after
+// the next run has already looked for it.
+func (s *Server) Settle(t testing.TB) {
+	t.Helper()
+	s.client.CloseIdleConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.conns.Load() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("fake Drive still has %d open connections", s.conns.Load())
+		}
+		time.Sleep(time.Millisecond)
+		s.client.CloseIdleConnections()
+	}
 }
 
 // prefix is put in front of every ID so source and destination IDs differ.

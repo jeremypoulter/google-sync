@@ -148,9 +148,6 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 			PropSrcModified: f.ModifiedTime,
 		},
 	}
-	if f.Md5Checksum != "" {
-		meta.AppProperties[PropSrcMD5] = f.Md5Checksum
-	}
 	// Always name the parent: without one, files.copy may put the copy in
 	// the source's folder (and inherit its sharing) if the new account can
 	// see that folder.
@@ -165,7 +162,10 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 	// merged into it) afterwards means someone edited the file mid-copy.
 	// If it can't be read, revBefore stays empty and the pre-copy time is
 	// kept, so the next run copies the file again rather than miss an edit.
-	var revBefore string
+	// srcMd5 is written only once the copy's own md5 is known, so it always
+	// names the bytes the copy really holds. A copy without one is safe:
+	// it is then compared by its own md5 alone.
+	var revBefore, copiedMD5 string
 	if f.Md5Checksum == "" {
 		revBefore, _ = c.latestRevision(ctx, f.Id)
 	}
@@ -188,7 +188,7 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 			// so record the value as it is now. Otherwise every later run
 			// would think the source had been edited.
 			if res != nil && res.DestID != "" && !res.Skipped {
-				mod, rerr := c.rerecordModified(ctx, f, revBefore, res.DestID)
+				mod, rerr := c.rerecordModified(ctx, f, revBefore, res.DestID, copiedMD5)
 				if rerr != nil && res.Warning == "" {
 					res.Warning = fmt.Sprintf("copied, but could not record the source's final modified time, so the next run may copy it again: %v", rerr)
 				}
@@ -208,13 +208,13 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 		return nil, err
 	}
 	res.DestID, res.DestLink = copied.Id, copied.WebViewLink
-	if f.Md5Checksum != "" && copied.Md5Checksum != "" && copied.Md5Checksum != f.Md5Checksum {
-		// The source changed while it was copied, so the copy holds other
-		// bytes than srcMd5 says. Record what it really holds, so a later
-		// return of the source to the old bytes is still seen as a change.
-		if merr := c.fixSrcMD5(ctx, copied.Id, copied.Md5Checksum); merr != nil {
-			res.Warning = fmt.Sprintf("copied, but the file changed during the copy and the copy's record could not be corrected, so a later run may miss a change: %v", merr)
-		}
+	if f.Md5Checksum != "" {
+		copiedMD5 = copied.Md5Checksum
+	}
+	if !created && copiedMD5 != "" {
+		// No share to undo, so no update follows to carry srcMd5. Without it
+		// the copy still works, compared by its own md5 alone.
+		_ = c.setSrcMD5(ctx, copied.Id, copiedMD5)
 	}
 	if replace != nil {
 		if _, terr := c.Dst.Files.Update(replace.Id, &drive.File{Trashed: true}).Context(ctx).Do(); terr != nil {
@@ -224,8 +224,8 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 	return res, nil
 }
 
-// fixSrcMD5 sets the copy's srcMd5 to md5, the bytes it really holds.
-func (c *Copier) fixSrcMD5(ctx context.Context, destID, md5 string) error {
+// setSrcMD5 records md5, the bytes the copy really holds, as its srcMd5.
+func (c *Copier) setSrcMD5(ctx context.Context, destID, md5 string) error {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	_, err := c.Dst.Files.Update(destID, &drive.File{AppProperties: map[string]string{PropSrcMD5: md5}}).Context(cctx).Do()
@@ -241,14 +241,22 @@ func (c *Copier) fixSrcMD5(ctx context.Context, destID, md5 string) error {
 // different md5 for files that have one, or a changed newest revision for
 // Google Docs (revBefore, empty if it could not be read, which also keeps the
 // pre-copy time).
-func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBefore, destID string) (string, error) {
+func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBefore, destID, copiedMD5 string) (string, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	f, err := c.Src.Files.Get(before.Id).Fields("modifiedTime,md5Checksum").SupportsAllDrives(true).Context(cctx).Do()
 	if err != nil {
+		if copiedMD5 != "" {
+			_ = c.setSrcMD5(ctx, destID, copiedMD5)
+		}
 		return "", err
 	}
-	if before.Md5Checksum != "" && f.Md5Checksum != before.Md5Checksum {
+	if before.Md5Checksum != "" && (f.Md5Checksum != before.Md5Checksum || copiedMD5 != before.Md5Checksum) {
+		// Changed during the copy: keep the old time so the next run looks
+		// again, and record the bytes the copy holds.
+		if copiedMD5 != "" {
+			_ = c.setSrcMD5(ctx, destID, copiedMD5)
+		}
 		return before.ModifiedTime, nil
 	}
 	if before.Md5Checksum == "" {
@@ -257,9 +265,13 @@ func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBe
 			return before.ModifiedTime, nil
 		}
 	}
+	props := map[string]string{PropSrcModified: f.ModifiedTime}
+	if copiedMD5 != "" {
+		props[PropSrcMD5] = copiedMD5
+	}
 	_, err = c.Dst.Files.Update(destID, &drive.File{
 		ModifiedTime:  f.ModifiedTime,
-		AppProperties: map[string]string{PropSrcModified: f.ModifiedTime},
+		AppProperties: props,
 	}).Context(cctx).Do()
 	return f.ModifiedTime, err
 }

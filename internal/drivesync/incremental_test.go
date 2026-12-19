@@ -446,3 +446,80 @@ func TestIncrementalKnownCopyDeletedWhileOlderCopyLive(t *testing.T) {
 		}
 	}
 }
+
+func TestIncrementalEditMarkSurvivesFailedFollowUp(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	cp := e.copyOf(t, ids["b1"])
+	e.src.Move(ids["b1"], ids["A"])
+	patches := 0
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/"+cp.ID) {
+			patches++
+			if patches == 1 {
+				e.dst.EditLocked(cp.ID, "edited in new") // after we read it
+				return 0, ""
+			}
+			return http.StatusBadRequest, "invalid" // any later update fails
+		}
+		return 0, ""
+	})
+	e.run(t)
+	e.dst.SetFault(nil)
+	e.src.Edit(ids["b1"], "edited in old")
+	e.run(t)
+	if got := e.dst.Get(cp.ID); got.Content != "edited in new" || got.Trashed {
+		t.Fatalf("edit made in the new account was overwritten: %+v", got)
+	}
+}
+
+func TestIncrementalFailedCleanRecordIsRetried(t *testing.T) {
+	e := setup(t)
+	e.sy.Opt.MaxAttempts = 3
+	ids, _ := e.synced(t)
+	cp := e.copyOf(t, ids["b1"])
+	e.src.Move(ids["b1"], ids["A"])
+	patches := 0
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/"+cp.ID) {
+			if patches++; patches == 2 {
+				return http.StatusBadRequest, "invalid"
+			}
+		}
+		return 0, ""
+	})
+	e.run(t)
+	e.dst.SetFault(nil)
+	e.run(t) // tries the item again and records the copy as up to date
+	if got := e.dst.Get(cp.ID).AppProps[drivecopy.PropSrcModified]; strings.HasPrefix(got, pendingMark) {
+		t.Fatalf("copy still marked as edited: %q", got)
+	}
+	e.src.Edit(ids["b1"], "edited in old")
+	if sum := e.run(t); sum.Updated != 1 || sum.Conflicts != 0 {
+		t.Fatalf("source edit not copied: %+v", sum)
+	}
+}
+
+func TestIncrementalSourceRevertedAfterFailedChecksumRecord(t *testing.T) {
+	e := setup(t)
+	id := e.src.AddFile(&fakedrive.File{Name: "x.txt", Content: "v1"})
+	var once sync.Once
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/copy") {
+			once.Do(func() { e.src.Edit(id, "v2") })
+		}
+		if r.Method == http.MethodPatch {
+			return http.StatusBadRequest, "invalid"
+		}
+		return 0, ""
+	})
+	if sum := e.run(t); sum.Copied != 1 {
+		t.Fatalf("first run %+v", sum)
+	}
+	e.dst.SetFault(nil)
+	e.src.Edit(id, "v1")
+	e.run(t)
+	if got := e.copyOf(t, id).Content; got != "v1" {
+		t.Fatalf("copy has %q after the source went back to v1", got)
+	}
+}

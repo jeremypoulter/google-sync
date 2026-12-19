@@ -210,15 +210,30 @@ func TestCancelThenResume(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	e.sy.Progress = nil
+	// Let requests the cancelled run left in flight land first, as they
+	// would long before a real next run.
+	e.src.Settle(t)
+	e.dst.Settle(t)
 	if _, err := e.sy.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(e.dst.Files(false)); n != 30 {
 		t.Fatalf("dest has %d, want 30", n)
 	}
+	// A share whose request reached Drive just as the run was cancelled
+	// can be left behind, as with real Drive. It must still be in the share
+	// record, which the next sync command clears before it runs.
+	recorded := map[string]bool{}
+	shares, err := e.db.Shares(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sh := range shares {
+		recorded[sh.FileID] = true
+	}
 	for _, f := range e.src.Files(false) {
-		if len(f.Perms) != 0 {
-			t.Errorf("%s still shared after cancel", f.Name)
+		if len(f.Perms) != 0 && !recorded[f.ID] {
+			t.Errorf("%s still shared after cancel, and not recorded for removal", f.Name)
 		}
 	}
 }
