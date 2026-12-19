@@ -101,7 +101,8 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 - Every run writes a CSV report to the profile's `reports` folder (the path
   is printed at the end): what was copied, updated, skipped, failed, edited
   in both accounts, or deleted in the old account. It opens in Excel or
-  Google Sheets.
+  Google Sheets. `gmigrate report` writes the latest run's report again, and
+  `gmigrate report 3` run 3's (the run number is in the report's name).
 
 ## Where the state lives
 

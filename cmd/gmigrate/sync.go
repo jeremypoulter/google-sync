@@ -6,26 +6,24 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
-	"google.golang.org/api/drive/v3"
-	"google.golang.org/api/gmail/v1"
-	"google.golang.org/api/option"
-
+	"github.com/jeremypoulter/google-sync/internal/app"
 	"github.com/jeremypoulter/google-sync/internal/config"
-	"github.com/jeremypoulter/google-sync/internal/drivecopy"
 	"github.com/jeremypoulter/google-sync/internal/drivesync"
 	"github.com/jeremypoulter/google-sync/internal/gmailsync"
 	"github.com/jeremypoulter/google-sync/internal/preflight"
-	"github.com/jeremypoulter/google-sync/internal/profile"
-	"github.com/jeremypoulter/google-sync/internal/report"
 	"github.com/jeremypoulter/google-sync/internal/state"
 )
 
 // progressEvery is how often a running sync prints a progress line.
 var progressEvery = 5 * time.Second
+
+func (c *common) session() (*app.Session, error) {
+	return app.Open(c.dataDir, c.profile, c.clientFile)
+}
 
 func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 	var c common
@@ -37,72 +35,26 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
-	p, err := c.open()
+	s, err := c.session()
 	if err != nil {
 		return err
 	}
-
-	prefixSet := false
-	fs.Visit(func(f *flag.Flag) { prefixSet = prefixSet || f.Name == "label-prefix" })
-	labelPrefix := *prefix
-	if p.GmailLabelPrefix != nil {
-		if prefixSet && *prefix != *p.GmailLabelPrefix {
-			return usageError("this profile already syncs labels with prefix %q; changing it would put labels in two places", *p.GmailLabelPrefix)
+	var want *string
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "label-prefix" {
+			want = prefix
 		}
-		labelPrefix = *p.GmailLabelPrefix
+	})
+	if _, err := s.LabelPrefix(want); err != nil {
+		return usageError("%v", err)
 	}
 
-	srcOpt, dstOpt, err := clients(ctx, &c, p)
-	if err != nil {
-		return err
-	}
-	src, err := gmail.NewService(ctx, srcOpt)
-	if err != nil {
-		return err
-	}
-	dst, err := gmail.NewService(ctx, dstOpt)
-	if err != nil {
-		return err
-	}
-	db, err := state.Open(p.Dir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = db.Close() }()
-	// Bind the state to the mailboxes the saved sign-ins actually reach,
-	// not only to the addresses recorded in the profile.
-	oldEmail, err := signedInAs(ctx, src, config.RoleOld, accountEmail(p, config.RoleOld))
-	if err != nil {
-		return err
-	}
-	newEmail, err := signedInAs(ctx, dst, config.RoleNew, accountEmail(p, config.RoleNew))
-	if err != nil {
-		return err
-	}
-	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
-		return err
-	}
-	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Gmail, *skipSpace, out); err != nil {
-		return err
-	}
-	if p.GmailLabelPrefix == nil {
-		// Fix the prefix before anything is copied with it, so even a crash
-		// mid-run cannot leave labels under two prefixes.
-		p.GmailLabelPrefix = &labelPrefix
-		if err := p.Save(); err != nil {
-			return err
-		}
-	}
-
-	fmt.Fprintf(out, "Syncing Gmail: %s -> %s\n", accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew))
+	fmt.Fprintf(out, "Syncing Gmail: %s -> %s\n", accountEmail(s, config.RoleOld), accountEmail(s, config.RoleNew))
 	start := time.Now()
 	var mu sync.Mutex
 	last := time.Now()
-	sy := &gmailsync.Syncer{
-		Src: src, Dst: dst, DB: db,
-		Opt: gmailsync.Options{
-			LabelPrefix: labelPrefix, IncludeSpamTrash: *spamTrash, Workers: *workers,
-		},
+	res, err := s.SyncGmail(ctx, app.GmailOptions{
+		LabelPrefix: want, IncludeSpamTrash: *spamTrash, Workers: *workers, SkipSpaceCheck: *skipSpace, Out: out,
 		Progress: func(pr gmailsync.Progress) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -120,12 +72,10 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 			fmt.Fprintf(out, "  %d %s found%s, %d copied, %d labels updated, %d already there, %d failed\n",
 				pr.Listed, what, listing, pr.Copied, pr.Updated, pr.Already, pr.Failed)
 		},
-	}
-	sum, err := sy.Run(ctx)
-	if sum != nil {
-		saveReport(p, db, sum.RunID, out)
-	}
-	if sum != nil {
+	})
+	if res != nil && res.Summary != nil {
+		sum := res.Summary
+		printReport(out, res.Report, res.ReportErr)
 		if sum.HistoryExpired {
 			fmt.Fprintln(out, "Gmail no longer has the change history since the last run, so every message was checked.")
 		}
@@ -143,7 +93,7 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
-			printGaveUp(out, db, state.Gmail, "message", gmailsync.DefaultMaxAttempts)
+			printGaveUp(out, res.GaveUp, "message")
 		}
 	}
 	switch {
@@ -152,61 +102,32 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		return nil
 	case err != nil:
 		return err
-	case sum.Failed > 0:
+	case res.Summary.Failed > 0:
 		fmt.Fprintln(out, "Run it again to retry the failed messages.")
 	}
 	return nil
 }
 
-func accountEmail(p *profile.Profile, r config.Role) string {
-	if a := p.Accounts[r]; a != nil {
-		return a.Email
+func accountEmail(s *app.Session, r config.Role) string {
+	if e := s.Email(r); e != "" {
+		return e
 	}
 	return "(not signed in)"
 }
 
-// signedInAs asks Gmail which mailbox a sign-in reaches and checks that it
-// is the one the profile recorded.
-func signedInAs(ctx context.Context, svc *gmail.Service, r config.Role, saved string) (string, error) {
-	prof, err := svc.Users.GetProfile("me").Context(ctx).Do()
+func printReport(out io.Writer, path string, err error) {
 	if err != nil {
-		return "", fmt.Errorf("checking the %s account's sign-in: %w", r, err)
-	}
-	if !strings.EqualFold(prof.EmailAddress, saved) {
-		return "", fmt.Errorf("the saved sign-in for the %s account reaches %s, but the profile records %s; run \"gmigrate signin %s\" again", r, prof.EmailAddress, saved, r)
-	}
-	return prof.EmailAddress, nil
-}
-
-// driveSignedInAs asks Drive which account a sign-in reaches and checks that
-// it is the one the profile recorded.
-func driveSignedInAs(ctx context.Context, svc *drive.Service, r config.Role, saved string) (string, error) {
-	about, err := svc.About.Get().Fields("user(emailAddress)").Context(ctx).Do()
-	if err != nil {
-		return "", fmt.Errorf("checking the %s account's sign-in: %w", r, err)
-	}
-	if about.User == nil || !strings.EqualFold(about.User.EmailAddress, saved) {
-		got := "an unknown account"
-		if about.User != nil {
-			got = about.User.EmailAddress
-		}
-		return "", fmt.Errorf("the saved sign-in for the %s account reaches %s, but the profile records %s; run \"gmigrate signin %s\" again", r, got, saved, r)
-	}
-	return about.User.EmailAddress, nil
-}
-
-// printGaveUp lists messages that are no longer retried, with their last
-// error, so they can be found and copied by hand.
-func printGaveUp(out io.Writer, db *state.DB, service, what string, maxAttempts int) {
-	failed, err := db.Failed(context.Background(), service, 0)
-	if err != nil {
-		fmt.Fprintf(out, "  (could not list them: %v)\n", err)
+		fmt.Fprintf(out, "Could not write the run report: %v\n", err)
 		return
 	}
-	for _, it := range failed {
-		if it.Attempts >= maxAttempts {
-			fmt.Fprintf(out, "  %s %s: %s\n", what, it.SrcID, it.LastError)
-		}
+	fmt.Fprintf(out, "Report: %s\n", path)
+}
+
+// printGaveUp lists items that are no longer retried, with their last
+// error, so they can be found and copied by hand.
+func printGaveUp(out io.Writer, items []state.Item, what string) {
+	for _, it := range items {
+		fmt.Fprintf(out, "  %s %s: %s\n", what, it.SrcID, it.LastError)
 	}
 }
 
@@ -219,59 +140,17 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
-	p, err := c.open()
+	s, err := c.session()
 	if err != nil {
-		return err
-	}
-	dstAcct, srcAcct := p.Accounts[config.RoleNew], p.Accounts[config.RoleOld]
-	if dstAcct == nil {
-		return errors.New("new account: not signed in (run: gmigrate signin new)")
-	}
-	if srcAcct == nil {
-		return errNotSignedIn
-	}
-	srcOpt, dstOpt, err := clients(ctx, &c, p)
-	if err != nil {
-		return err
-	}
-	src, err := drive.NewService(ctx, srcOpt)
-	if err != nil {
-		return err
-	}
-	dst, err := drive.NewService(ctx, dstOpt)
-	if err != nil {
-		return err
-	}
-	db, err := state.Open(p.Dir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = db.Close() }()
-	oldEmail, err := driveSignedInAs(ctx, src, config.RoleOld, srcAcct.Email)
-	if err != nil {
-		return err
-	}
-	newEmail, err := driveSignedInAs(ctx, dst, config.RoleNew, dstAcct.Email)
-	if err != nil {
-		return err
-	}
-	if err := db.BindAccounts(ctx, oldEmail, newEmail); err != nil {
-		return err
-	}
-	if err := removeLeftoverShares(ctx, p, db, &drivecopy.Copier{Src: src, Dst: dst, DstEmail: newEmail, Shares: noteRemoved{db}}, out); err != nil {
-		return err
-	}
-	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Drive, *skipSpace, out); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(out, "Syncing Drive: %s -> %s\n", srcAcct.Email, dstAcct.Email)
+	fmt.Fprintf(out, "Syncing Drive: %s -> %s\n", accountEmail(s, config.RoleOld), accountEmail(s, config.RoleNew))
 	start := time.Now()
 	var mu sync.Mutex
 	last := time.Now()
-	sy := &drivesync.Syncer{
-		Src: src, Dst: dst, DB: db, DstEmail: newEmail, SrcEmail: oldEmail,
-		Opt: drivesync.Options{DstFolder: *folder, Workers: *workers},
+	res, err := s.SyncDrive(ctx, app.DriveOptions{
+		Folder: *folder, Workers: *workers, SkipSpaceCheck: *skipSpace, Out: out,
 		Progress: func(pr drivesync.Progress) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -286,10 +165,10 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 			fmt.Fprintf(out, "  %d found%s, %d folders made, %d copied, %d updated, %d already there, %d failed\n",
 				pr.Listed, listing, pr.Folders, pr.Copied, pr.Updated, pr.Already, pr.Failed)
 		},
-	}
-	sum, err := sy.Run(ctx)
-	if sum != nil {
-		saveReport(p, db, sum.RunID, out)
+	})
+	if res != nil && res.Summary != nil {
+		sum := res.Summary
+		printReport(out, res.Report, res.ReportErr)
 		what := "files and folders"
 		if sum.Incremental {
 			what = "changed files and folders since the last sync"
@@ -307,11 +186,11 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d files failed on every attempt and are no longer retried:\n", sum.GaveUp)
-			printGaveUp(out, db, state.Drive, "file", drivesync.DefaultMaxAttempts)
+			printGaveUp(out, res.GaveUp, "file")
 		}
-	}
-	if sum != nil && sum.SharesLeft > 0 {
-		fmt.Fprintf(out, "%d temporary shares could not be removed; the next run removes them first.\n", sum.SharesLeft)
+		if sum.SharesLeft > 0 {
+			fmt.Fprintf(out, "%d temporary shares could not be removed; the next run removes them first.\n", sum.SharesLeft)
+		}
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -319,89 +198,53 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 		return nil
 	case err != nil:
 		return err
-	case sum.Failed > 0:
+	case res.Summary.Failed > 0:
 		fmt.Fprintln(out, "Run it again to retry the failed files.")
 	}
 	return nil
 }
 
-// noteRemoved lets the copier forget a share in the state once removed.
-type noteRemoved struct{ db *state.DB }
-
-func (n noteRemoved) IntendShare(context.Context, string) error { return nil }
-
-func (n noteRemoved) ShareGranted(context.Context, string, string) error { return nil }
-
-func (n noteRemoved) ShareRemoved(ctx context.Context, fileID string) error {
-	return n.db.ShareRemoved(ctx, fileID)
-}
-
-// firstRunSpaceCheck refuses a service's first sync if the old account's
-// data clearly will not fit in the new account. A run that already started
-// (even if interrupted) is not checked again: it only copies what is left,
-// and running out of space stops it cleanly anyway.
-func firstRunSpaceCheck(ctx context.Context, srcOpt, dstOpt option.ClientOption, db *state.DB, service string, skip bool, out io.Writer) error {
-	if skip {
-		return nil
-	}
-	if _, err := db.Cursor(ctx, service); err == nil {
-		return nil
-	}
-	if started, err := db.HasItems(ctx, service); err != nil || started {
-		return err
-	}
-	src, err := drive.NewService(ctx, srcOpt)
+func cmdReport(ctx context.Context, args []string, out io.Writer) error {
+	var c common
+	fs := newFlags("report", &c)
+	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	dst, err := drive.NewService(ctx, dstOpt)
+	s, err := c.session()
 	if err != nil {
 		return err
 	}
-	return spaceCheck(ctx, src, dst, service, out)
-}
-
-// spaceCheck measures both accounts and refuses or warns for service.
-func spaceCheck(ctx context.Context, src, dst *drive.Service, service string, out io.Writer) error {
-	sp, err := preflight.Measure(ctx, src, dst)
+	var id int64
+	switch len(pos) {
+	case 0:
+		// The most recent run of either service.
+		for _, svc := range []string{state.Gmail, state.Drive} {
+			r, err := s.LastRun(ctx, svc)
+			if err != nil {
+				return err
+			}
+			if r != nil && r.ID > id {
+				id = r.ID
+			}
+		}
+		if id == 0 {
+			return fmt.Errorf("profile %q has not synced anything yet", s.Profile.Name)
+		}
+	case 1:
+		id, err = strconv.ParseInt(pos[0], 10, 64)
+		if err != nil || id <= 0 {
+			return usageError("report needs a run number, e.g. \"gmigrate report 3\"")
+		}
+	default:
+		return usageError("report takes at most one run number")
+	}
+	path, err := s.Report(ctx, id)
 	if err != nil {
 		return err
-	}
-	gm, dr := service == state.Gmail, service == state.Drive
-	switch {
-	case sp.Fits(gm, dr):
-		return nil
-	case sp.SurelyTooBig(dr):
-		return fmt.Errorf("the old account's %s uses about %s, but the new account has only %s free. "+
-			"Free up space or add Google One storage first, or add --skip-space-check to copy as much as fits",
-			service, preflight.Bytes(sp.Need(gm, dr)), preflight.Bytes(sp.Free()))
-	}
-	// Gmail's size is only an estimate (in a Workspace organisation it can
-	// include other people's use), so warn rather than refuse.
-	fmt.Fprintf(out, "WARNING: Google reports up to %s of Gmail and Photos in the old account, and the new one has %s free. "+
-		"If it fills up, the sync stops and says so.\n", preflight.Bytes(sp.OldOther), preflight.Bytes(sp.Free()))
-	return nil
-}
-
-// saveReport writes the run's CSV report into the profile and says where.
-func saveReport(p *profile.Profile, db *state.DB, runID int64, out io.Writer) {
-	ctx := context.Background()
-	run, err := db.GetRun(ctx, runID)
-	if err != nil {
-		fmt.Fprintf(out, "Could not read the run report: %v\n", err)
-		return
-	}
-	events, err := db.Events(ctx, runID)
-	if err != nil {
-		fmt.Fprintf(out, "Could not read the run report: %v\n", err)
-		return
-	}
-	path, err := report.Save(p.Dir, run, events)
-	if err != nil {
-		fmt.Fprintf(out, "Could not save the run report: %v\n", err)
-		return
 	}
 	fmt.Fprintf(out, "Report: %s\n", path)
+	return nil
 }
 
 // orName prefers the address Google answered for over the saved one.
@@ -418,27 +261,15 @@ func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
-	p, err := c.open()
+	s, err := c.session()
 	if err != nil {
 		return err
 	}
-	srcOpt, dstOpt, err := clients(ctx, &c, p)
+	sp, err := s.Space(ctx)
 	if err != nil {
 		return err
 	}
-	src, err := drive.NewService(ctx, srcOpt)
-	if err != nil {
-		return err
-	}
-	dst, err := drive.NewService(ctx, dstOpt)
-	if err != nil {
-		return err
-	}
-	sp, err := preflight.Measure(ctx, src, dst)
-	if err != nil {
-		return err
-	}
-	printSpace(out, sp, accountEmail(p, config.RoleOld), accountEmail(p, config.RoleNew))
+	printSpace(out, sp, accountEmail(s, config.RoleOld), accountEmail(s, config.RoleNew))
 	return nil
 }
 

@@ -13,16 +13,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"strings"
 	"time"
 
-	"github.com/jeremypoulter/google-sync/internal/auth"
+	"github.com/jeremypoulter/google-sync/internal/app"
 	"github.com/jeremypoulter/google-sync/internal/browser"
 	"github.com/jeremypoulter/google-sync/internal/config"
 	"github.com/jeremypoulter/google-sync/internal/profile"
-	"github.com/jeremypoulter/google-sync/internal/state"
-	"github.com/jeremypoulter/google-sync/internal/tokenstore"
 )
 
 const usage = `gmigrate - copy Google Workspace data to a personal Google account
@@ -35,6 +31,7 @@ Commands:
   sync gmail         Copy the whole mailbox; run again to copy what is new
   sync drive         Copy everything you own in My Drive, with its folders
   check              Compare the old account's size with the new one's free space
+  report [RUN]       Write a run's CSV report again (default: the latest run)
   status             Show signed-in accounts and which M0 checks have passed
   version            Print the version
 
@@ -112,6 +109,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "check":
 		err = cmdCheck(ctx, args[1:], stdout)
+	case "report":
+		err = cmdReport(ctx, args[1:], stdout)
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)
 	case "status":
@@ -183,73 +182,27 @@ func cmdSignIn(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return usageError("%v", err)
 	}
-	p, err := c.open()
+	s, err := c.session()
 	if err != nil {
 		return err
 	}
-	cfg, err := config.OAuthConfig(role, c.clientFile)
-	if err != nil {
+	// Fail before the browser opens if there is no OAuth client.
+	if _, err := config.OAuthConfig(role, c.clientFile); err != nil {
 		return err
 	}
 
 	which := map[config.Role]string{config.RoleOld: "OLD Workspace", config.RoleNew: "NEW personal"}[role]
-	fmt.Fprintf(out, "Signing in to your %s Google account for profile %q.\n", which, p.Name)
+	fmt.Fprintf(out, "Signing in to your %s Google account for profile %q.\n", which, s.Profile.Name)
 	fmt.Fprintln(out, `Google will say "Google hasn't verified this app". That is expected for this`)
 	fmt.Fprintln(out, `family-only tool: click "Advanced", then "Go to GMigrate (unsafe)", then tick every box.`)
 	fmt.Fprintln(out)
 
-	opt := auth.SignInOptions{LoginHint: *hint, Out: out, Timeout: *timeout}
+	opt := app.SignInOptions{Domain: *domain, LoginHint: *hint, Out: out, Timeout: *timeout}
 	if !*noBrowser {
 		opt.OpenBrowser = browser.Open
 	}
-	tok, err := auth.SignIn(ctx, cfg, opt)
+	id, err := s.SignIn(ctx, role, opt)
 	if err != nil {
-		check := profile.CheckSignInOld
-		if role == config.RoleNew {
-			check = profile.CheckSignInNew
-		}
-		_ = p.SetCheck(check, false, err.Error())
-		return err
-	}
-	id, err := auth.IdentityFromToken(tok)
-	if err != nil {
-		return err
-	}
-	if err := auth.CheckRole(role, id, *domain); err != nil {
-		return fmt.Errorf("wrong account: %w. Nothing was saved; run signin again and pick the other account", err)
-	}
-	// Refuse to pair the same address on both sides.
-	other := config.RoleNew
-	if role == config.RoleNew {
-		other = config.RoleOld
-	}
-	if a := p.Accounts[other]; a != nil && strings.EqualFold(a.Email, id.Email) {
-		return fmt.Errorf("%s is already this profile's %s account", id.Email, other)
-	}
-
-	if role == config.RoleOld {
-		if a := p.Accounts[config.RoleOld]; a != nil && !strings.EqualFold(a.Email, id.Email) {
-			if mine, _ := p.PendingUnsharesFor(a.Email); len(mine) > 0 {
-				return fmt.Errorf("%s still has a temporary Drive share to remove; sign in as %s and run `spike drive` first, then switch accounts", a.Email, a.Email)
-			}
-			if n, err := sharesLeftBy(p.Dir, a.Email); err != nil {
-				return err
-			} else if n > 0 {
-				return fmt.Errorf("%s still has %d temporary Drive shares to remove; run `gmigrate sync drive` as %s first, then switch accounts", a.Email, n, a.Email)
-			}
-		}
-	}
-	p.ResetChecksForSignIn(role, id.Email)
-	now := time.Now().UTC()
-	if err := p.SaveToken(role, &tokenstore.Record{Token: tok, ObtainedAt: now}); err != nil {
-		return err
-	}
-	p.Accounts[role] = &profile.Account{Email: id.Email, Domain: id.HostedDomain, SignedInAt: now}
-	check := profile.CheckSignInOld
-	if role == config.RoleNew {
-		check = profile.CheckSignInNew
-	}
-	if err := p.SetCheck(check, true, id.Email); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Signed in as %s", id.Email)
@@ -309,28 +262,4 @@ func formatAge(d time.Duration) string {
 		return fmt.Sprintf("%.1f days", d.Hours()/24)
 	}
 	return d.Round(time.Minute).String()
-}
-
-// sharesLeftBy counts temporary shares in the sync state made from the given
-// old account that may still be in place.
-func sharesLeftBy(profileDir, email string) (int, error) {
-	if _, err := os.Stat(filepath.Join(profileDir, state.FileName)); errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	db, err := state.Open(profileDir)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = db.Close() }()
-	shares, err := db.Shares(context.Background())
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, sh := range shares {
-		if strings.EqualFold(sh.SrcEmail, email) {
-			n++
-		}
-	}
-	return n, nil
 }
