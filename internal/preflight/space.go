@@ -92,6 +92,22 @@ func (s *Space) SurelyTooBig(drive bool) bool {
 	return drive && !s.Fits(false, true)
 }
 
+// Verdict says in a sentence whether everything will fit.
+func (s *Space) Verdict() string {
+	switch {
+	case s.Fits(true, true):
+		return "Everything should fit."
+	case s.SurelyTooBig(true):
+		return "Drive alone will NOT fit. Free up space in the old account or add Google One storage to the new one."
+	}
+	// Only the Gmail figure, an upper bound, is over the free space.
+	return "Drive fits, but Gmail might not: Google's Gmail figure is an upper bound, so it may still fit. " +
+		"If the new account fills up, the sync stops and says so."
+}
+
+// Caveat is what the storage figures leave out, for showing with them.
+const Caveat = "Copies of Google Docs, Sheets and Slides use storage in the new account, even old ones that did not count in the old account. Photos are counted here but not copied until M3."
+
 // Bytes formats a size for people, e.g. "12.3 GB".
 func Bytes(n int64) string {
 	const unit = 1000

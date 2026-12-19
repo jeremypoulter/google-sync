@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GMigrate</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <img src="logo.svg" alt="" width="32" height="32">
+  <h1>GMigrate</h1>
+  <span id="profile" class="muted"></span>
+</header>
+
+<nav aria-label="Steps"><ol id="steps"></ol></nav>
+
+<main>
+  <section data-step="welcome" data-title="Welcome">
+    <h2>Move your Google Workspace data to your personal account</h2>
+    <p>This copies your email and your Google Drive from your <b>old</b> Workspace account
+      (the one that is being shut down) into your <b>new</b> personal Google account.</p>
+    <ul>
+      <li>It only <b>copies</b>. Nothing in your old account is changed or deleted.</li>
+      <li>Nothing in your new account is ever deleted.</li>
+      <li>You can stop at any time and carry on later, and run it again whenever you like to
+        pick up anything new.</li>
+    </ul>
+    <p class="muted">Calendar, contacts, photos and the rest come in a later version.</p>
+    <div class="actions"><button class="primary" data-next>Start</button></div>
+  </section>
+
+  <section data-step="old" data-title="Old account">
+    <h2>Sign in to your old Workspace account</h2>
+    <p>Your browser will open. Pick your <b>old</b> account (the one on the family domain).</p>
+    <div class="note">
+      <p>Google will say <b>"Google hasn't verified this app"</b>. That is expected: this is a
+        family-only tool. Click <b>Advanced</b>, then <b>Go to GMigrate (unsafe)</b>, then tick
+        every box and click <b>Continue</b>.</p>
+      <p>If it says the app is <b>blocked by your organisation</b>, ask Jeremy to trust it.</p>
+    </div>
+    <p class="account" data-account="old"></p>
+    <div class="actions">
+      <button data-back>Back</button>
+      <button class="primary" data-signin="old">Sign in</button>
+      <button data-cancel-signin hidden>Cancel</button>
+      <button data-next data-needs="old">Next</button>
+    </div>
+  </section>
+
+  <section data-step="new" data-title="New account">
+    <h2>Sign in to your new personal account</h2>
+    <p>Your browser will open again. This time pick your <b>new</b> account (usually an
+      @gmail.com address). You will see the same "hasn't verified" screen.</p>
+    <p class="account" data-account="new"></p>
+    <div class="actions">
+      <button data-back>Back</button>
+      <button class="primary" data-signin="new">Sign in</button>
+      <button data-cancel-signin hidden>Cancel</button>
+      <button data-next data-needs="new">Next</button>
+    </div>
+  </section>
+
+  <section data-step="space" data-title="Check space">
+    <h2>Will it fit?</h2>
+    <p>Personal Google accounts have 15 GB free, shared by Gmail, Drive and Photos.
+      Copies of Google Docs, Sheets and Slides count too.</p>
+    <table id="space" hidden>
+      <tr><th scope="row">Old account: Drive</th><td data-f="oldDrive"></td></tr>
+      <tr><th scope="row">Old account: Gmail (and Photos), at most</th><td data-f="oldOther"></td></tr>
+      <tr><th scope="row">New account: free</th><td data-f="newFree"></td></tr>
+    </table>
+    <p id="verdict" role="status"></p>
+    <div class="actions">
+      <button data-back>Back</button>
+      <button class="primary" id="check">Check</button>
+      <button data-next>Next</button>
+    </div>
+  </section>
+
+  <section data-step="choose" data-title="Choose">
+    <h2>What to copy</h2>
+    <fieldset>
+      <label><input type="checkbox" id="opt-gmail" checked> Gmail</label>
+      <div class="sub">
+        <label for="opt-prefix">Put copied labels under</label>
+        <input id="opt-prefix" placeholder="(no prefix)" size="16">
+        <p class="muted" id="prefix-note">For example "Old/" keeps them apart from your own labels.
+          This is fixed after the first copy.</p>
+        <label><input type="checkbox" id="opt-spam"> Also copy Spam and Trash</label>
+      </div>
+      <label><input type="checkbox" id="opt-drive" checked> Google Drive (the files you own)</label>
+      <div class="sub">
+        <label for="opt-folder">Into folder (ID, optional)</label>
+        <input id="opt-folder" placeholder="top of My Drive" size="34">
+      </div>
+      <label><input type="checkbox" id="opt-skipspace"> Start even if it looks too big</label>
+    </fieldset>
+    <div class="actions">
+      <button data-back>Back</button>
+      <button class="primary" id="start">Copy now</button>
+    </div>
+  </section>
+
+  <section data-step="run" data-title="Copy">
+    <h2>Copying</h2>
+    <p class="muted">You can keep using your computer. If you stop or close this window,
+      the next run carries on where this one left off.</p>
+    <div id="bars"></div>
+    <details open><summary>Log</summary><pre id="log" aria-live="polite"></pre></details>
+    <div class="actions">
+      <button id="stop">Stop</button>
+    </div>
+  </section>
+
+  <section data-step="report" data-title="Report">
+    <h2 id="report-title">Done</h2>
+    <div id="results"></div>
+    <div class="actions">
+      <button data-goto="choose">Change options</button>
+      <button class="primary" id="again">Sync again</button>
+    </div>
+  </section>
+</main>
+
+<div id="error" role="alert" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

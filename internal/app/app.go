@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/api/drive/v3"
@@ -37,6 +38,9 @@ type Session struct {
 	Profile    *profile.Profile
 	ClientFile string
 
+	// mu guards Profile.GmailLabelPrefix, which a sync sets while a GUI
+	// may be reading it.
+	mu sync.Mutex
 	// newClients builds API clients; tests replace it.
 	newClients func(ctx context.Context) (src, dst option.ClientOption, err error)
 }
@@ -392,10 +396,24 @@ type GmailOptions struct {
 	Out io.Writer
 }
 
+// SavedLabelPrefix is the Gmail label prefix fixed by the first sync, or
+// nil before then.
+func (s *Session) SavedLabelPrefix() *string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Profile.GmailLabelPrefix == nil {
+		return nil
+	}
+	v := *s.Profile.GmailLabelPrefix
+	return &v
+}
+
 // LabelPrefix is the prefix a Gmail sync would use given the one asked for
 // (nil: none asked for).
 func (s *Session) LabelPrefix(want *string) (string, error) {
 	p := s.Profile
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	switch {
 	case p.GmailLabelPrefix != nil && want != nil && *want != *p.GmailLabelPrefix:
 		return "", ErrLabelPrefixChange{*p.GmailLabelPrefix}
@@ -450,14 +468,8 @@ func (s *Session) SyncGmail(ctx context.Context, opt GmailOptions) (*Result[gmai
 			return nil, err
 		}
 	}
-	if p.GmailLabelPrefix == nil {
-		// Fix the prefix before anything is copied with it, so even a crash
-		// mid-run cannot leave labels under two prefixes.
-		p.GmailLabelPrefix = &prefix
-		if err := p.Save(); err != nil {
-			p.GmailLabelPrefix = nil
-			return nil, err
-		}
+	if err := s.fixPrefix(prefix); err != nil {
+		return nil, err
 	}
 	sy := &gmailsync.Syncer{
 		Src: src, Dst: dst, DB: db, Progress: opt.Progress,
@@ -469,6 +481,23 @@ func (s *Session) SyncGmail(ctx context.Context, opt GmailOptions) (*Result[gmai
 		res.Report, res.GaveUp, res.ReportErr = s.finish(ctx, db, sum.RunID, state.Gmail, gmailsync.DefaultMaxAttempts, sum.GaveUp)
 	}
 	return res, err
+}
+
+// fixPrefix saves the label prefix before anything is copied with it, so
+// even a crash mid-run cannot leave labels under two prefixes.
+func (s *Session) fixPrefix(prefix string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.Profile
+	if p.GmailLabelPrefix != nil {
+		return nil
+	}
+	p.GmailLabelPrefix = &prefix
+	if err := p.Save(); err != nil {
+		p.GmailLabelPrefix = nil
+		return err
+	}
+	return nil
 }
 
 // DriveOptions control a Drive sync.

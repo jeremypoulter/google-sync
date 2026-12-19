@@ -186,8 +186,10 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+        # desktop,production: Wails needs these tags for the window to open
+        # (they only matter on Windows; Linux has no window yet).
         run: >-
-          go build -trimpath
+          go build -trimpath -tags desktop,production
           -ldflags "-s -w -X github.com/jeremypoulter/google-sync/internal/config.Version=${GITHUB_SHA::7}"
           -o "dist/gmigrate-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
           ./cmd/gmigrate

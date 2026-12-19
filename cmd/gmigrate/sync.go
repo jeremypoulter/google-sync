@@ -284,15 +284,6 @@ func printSpace(out io.Writer, sp *preflight.Space, oldName, newName string) {
 	} else {
 		fmt.Fprintf(out, "  %s used of %s, %s free\n", preflight.Bytes(sp.NewUsage), preflight.Bytes(sp.NewLimit), preflight.Bytes(sp.Free()))
 	}
-	switch {
-	case sp.Fits(true, true):
-		fmt.Fprintln(out, "Everything should fit.")
-	case sp.SurelyTooBig(true):
-		fmt.Fprintln(out, "Drive alone will NOT fit. Free up space in the old account or add Google One storage to the new one.")
-	default:
-		// Only the Gmail figure, an upper bound, is over the free space.
-		fmt.Fprintln(out, "Drive fits, but Gmail might not: Google's Gmail figure is an upper bound, so it may still fit. "+
-			"If the new account fills up, the sync stops and says so.")
-	}
-	fmt.Fprintln(out, "Copies of Google Docs, Sheets and Slides use storage in the new account, even old ones that did not count in the old account. Photos are counted here but not copied until M3.")
+	fmt.Fprintln(out, sp.Verdict())
+	fmt.Fprintln(out, preflight.Caveat)
 }

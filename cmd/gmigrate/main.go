@@ -1,8 +1,9 @@
 // Command gmigrate copies a person's Google Workspace data into their new
 // consumer Google account.
 //
-// This is the M0 spike build: headless commands that prove the auth design
-// and the two core copy operations before the GUI and sync engine are built.
+// Double-clicked on Windows it opens the wizard window; from a terminal it
+// takes commands (signin, sync gmail, sync drive, check, and the M0 spike
+// checks).
 package main
 
 import (
@@ -27,6 +28,7 @@ Usage:
   gmigrate <command> [flags]
 
 Commands:
+  gui                Open the window (what a double-click does; Windows only)
   signin old|new     Sign in to the old Workspace account or the new account
   sync gmail         Copy the whole mailbox; run again to copy what is new
   sync drive         Copy everything you own in My Drive, with its folders
@@ -73,6 +75,11 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	// Double-clicked in Explorer: open the window instead of printing help.
+	if len(args) == 0 && startedFromExplorer() {
+		hideConsole()
+		args = []string{"gui"}
+	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -107,6 +114,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		default:
 			err = usageError("unknown sync service %q: use gmail or drive", args[1])
 		}
+	case "gui":
+		err = cmdGUI(ctx, args[1:], stdout)
 	case "check":
 		err = cmdCheck(ctx, args[1:], stdout)
 	case "report":
