@@ -83,6 +83,26 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
     file changes in the old account later. Folders you delete are made
     again if something new needs to go in them.
 
+## Space check and reports
+
+- `gmigrate check` compares the old account's Gmail and Drive usage with the
+  new account's free space, for the accounts Google says are signed in.
+  Google does not report Photos separately, so they are counted with Gmail.
+  In a Workspace organisation with pooled storage Google reports the whole
+  organisation's use, so the Gmail figure is only an upper bound.
+- Google Docs, Sheets and Slides use storage once created or edited after
+  1 June 2021. Every copy is a new file, so copies of older Docs use space
+  in the new account even though the originals did not count.
+- The first `sync drive` refuses to start if the Drive data clearly will not
+  fit; `--skip-space-check` starts anyway. The first `sync gmail` only warns,
+  because its size is an estimate. A first run that was interrupted is not
+  checked again. If the new account fills up mid-run, the run stops cleanly
+  and says so.
+- Every run writes a CSV report to the profile's `reports` folder (the path
+  is printed at the end): what was copied, updated, skipped, failed, edited
+  in both accounts, or deleted in the old account. It opens in Excel or
+  Google Sheets.
+
 ## Where the state lives
 
 `state.db` in the profile folder (`%LOCALAPPDATA%\GMigrate\profiles\<profile>\`)

@@ -242,3 +242,20 @@ func TestShareLifecycle(t *testing.T) {
 		t.Fatalf("shares %+v %v", got, err)
 	}
 }
+
+func TestHasItems(t *testing.T) {
+	db, _ := open(t)
+	ctx := context.Background()
+	if has, err := db.HasItems(ctx, Drive); err != nil || has {
+		t.Fatalf("empty: %v %v", has, err)
+	}
+	if _, err := db.Fail(ctx, Drive, "f1", errors.New("x")); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := db.HasItems(ctx, Drive); err != nil || !has {
+		t.Fatalf("after a failure: %v %v", has, err)
+	}
+	if has, _ := db.HasItems(ctx, Gmail); has {
+		t.Fatal("other service counted")
+	}
+}

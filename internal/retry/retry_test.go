@@ -138,6 +138,13 @@ func TestDailyQuotaIsDetectable(t *testing.T) {
 	if !IsDailyQuota(apiErr) {
 		t.Fatalf("IsDailyQuota(%v) = false", apiErr)
 	}
+	if IsStorageFull(apiErr) {
+		t.Fatal("daily limit is not storage full")
+	}
+	full := &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "storageQuotaExceeded"}}}
+	if !IsStorageFull(full) || !IsDailyQuota(full) {
+		t.Fatal("storageQuotaExceeded should be storage full and not retried")
+	}
 	if IsDailyQuota(errors.New("x")) {
 		t.Fatal("plain error is not a quota error")
 	}

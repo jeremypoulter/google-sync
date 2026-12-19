@@ -2,6 +2,7 @@ package drivesync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -602,5 +603,53 @@ func TestIncrementalEditBeforeCleanRecordWithLostAnswerStillCounts(t *testing.T)
 	e.run(t)
 	if got := e.dst.Get(cp.ID); got.Content != "edited in new" || got.Trashed {
 		t.Fatalf("edit made in the new account was overwritten: %+v", got)
+	}
+}
+
+func TestIncrementalStorageFullStopsWithAdvice(t *testing.T) {
+	for _, tc := range []struct{ name, path, method string }{
+		{"file copy", "/copy", http.MethodPost},
+		{"folder create", "/files", http.MethodPost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			ids, _ := e.synced(t)
+			d := e.src.AddFolder("D", ids["A"])
+			e.src.AddFile(&fakedrive.File{Name: "d1.txt", Parents: []string{d}, Content: "d1"})
+			e.src.AddFile(&fakedrive.File{Name: "a2.txt", Parents: []string{ids["A"]}, Content: "a2"})
+			e.dst.SetFault(func(r *http.Request) (int, string) {
+				if r.Method == tc.method && strings.HasSuffix(r.URL.Path, tc.path) {
+					return http.StatusForbidden, "storageQuotaExceeded"
+				}
+				return 0, ""
+			})
+			sum, err := e.sy.Run(context.Background())
+			if !errors.Is(err, ErrStorageFull) || sum.Failed != 0 {
+				t.Fatalf("err %v sum %+v", err, sum)
+			}
+			run, _ := e.db.LastRun(context.Background(), state.Drive)
+			if run.Outcome != state.OutcomeInterrupted {
+				t.Errorf("outcome %q", run.Outcome)
+			}
+		})
+	}
+}
+
+func TestIncrementalStorageFullOnMoveStops(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	e.src.Move(ids["b1"], ids["A"])
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPatch {
+			return http.StatusForbidden, "storageQuotaExceeded"
+		}
+		return 0, ""
+	})
+	sum, err := e.sy.Run(context.Background())
+	if !errors.Is(err, ErrStorageFull) || sum.Failed != 0 {
+		t.Fatalf("err %v sum %+v", err, sum)
+	}
+	if it, _ := e.db.Get(context.Background(), state.Drive, ids["b1"]); it == nil || it.Attempts != 0 {
+		t.Fatalf("storage stop used an attempt: %+v", it)
 	}
 }

@@ -75,6 +75,10 @@ type Syncer struct {
 // stopped cleanly and can be repeated later.
 var ErrDailyQuota = errors.New("the daily Gmail limit for this account was reached; run the sync again tomorrow to carry on")
 
+// ErrStorageFull is returned when the new account ran out of storage. The
+// run stopped cleanly; free up space or add storage, then run it again.
+var ErrStorageFull = errors.New("the new account is out of storage space; free some up or add Google One storage, then run the sync again")
+
 // Summary is what a run did.
 type Summary struct {
 	RunID int64
@@ -168,7 +172,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 				return sum, err
 			}
 		case herr != nil:
-			if errors.Is(herr, ErrDailyQuota) || ctx.Err() != nil {
+			if errors.Is(herr, ErrDailyQuota) || errors.Is(herr, ErrStorageFull) || ctx.Err() != nil {
 				outcome = state.OutcomeInterrupted
 			}
 			return sum, herr
@@ -221,7 +225,7 @@ func (s *Syncer) Run(ctx context.Context) (*Summary, error) {
 	wg.Wait()
 
 	switch cause := context.Cause(ctx); {
-	case errors.Is(cause, ErrDailyQuota), errors.Is(cause, ErrNeedsSignIn):
+	case errors.Is(cause, ErrDailyQuota), errors.Is(cause, ErrStorageFull), errors.Is(cause, ErrNeedsSignIn):
 		outcome = state.OutcomeInterrupted
 		return sum, cause
 	case cause != nil && !errors.Is(cause, context.Canceled):
@@ -288,8 +292,8 @@ func (s *Syncer) list(ctx context.Context, out chan<- job, w *worker, refresh bo
 		}
 		resp, err := call.Do()
 		if err != nil {
-			if retry.IsDailyQuota(err) {
-				return ErrDailyQuota
+			if stop := stopErr(err); stop != nil {
+				return stop
 			}
 			return fmt.Errorf("listing old mailbox: %w", err)
 		}
@@ -367,8 +371,8 @@ func (s *Syncer) readHistory(ctx context.Context, cursor string, w *worker) (*ch
 			if errors.As(err, &gerr) && gerr.Code == http.StatusNotFound {
 				return nil, "", errHistoryExpired
 			}
-			if retry.IsDailyQuota(err) {
-				return nil, "", ErrDailyQuota
+			if stop := stopErr(err); stop != nil {
+				return nil, "", stop
 			}
 			return nil, "", fmt.Errorf("reading old mailbox changes: %w", err)
 		}
@@ -572,8 +576,8 @@ func (w *worker) fail(ctx context.Context, id string, err error) error {
 	if ctx.Err() != nil {
 		return nil // stopping; the next run retries this one
 	}
-	if retry.IsDailyQuota(err) {
-		return ErrDailyQuota
+	if stop := stopErr(err); stop != nil {
+		return stop
 	}
 	if _, ferr := w.s.DB.Fail(ctx, state.Gmail, id, err); ferr != nil {
 		return ferr
@@ -730,4 +734,20 @@ func (l labelStore) LabelDest(ctx context.Context, srcLabelID string) (string, b
 
 func (l labelStore) SetLabelDest(ctx context.Context, srcLabelID, dstLabelID string) error {
 	return l.db.Put(ctx, state.Item{Service: state.GmailLabel, SrcID: srcLabelID, DstID: dstLabelID, Status: state.StatusDone})
+}
+
+// stopErr turns errors that should stop the whole run into this package's
+// clear versions, or returns nil.
+func stopErr(err error) error {
+	switch {
+	case errors.Is(err, ErrStorageFull):
+		return ErrStorageFull
+	case errors.Is(err, ErrDailyQuota):
+		return ErrDailyQuota
+	case retry.IsStorageFull(err):
+		return ErrStorageFull
+	case retry.IsDailyQuota(err):
+		return ErrDailyQuota
+	}
+	return nil
 }

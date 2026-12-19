@@ -450,3 +450,18 @@ func TestFirstErrSkipsCancellation(t *testing.T) {
 		t.Fatalf("got %v, want %v", e.get(), real)
 	}
 }
+
+func TestStorageFullStopsWithAdvice(t *testing.T) {
+	e := setup(t)
+	e.seed()
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/copy") {
+			return http.StatusForbidden, "storageQuotaExceeded"
+		}
+		return 0, ""
+	})
+	sum, err := e.sy.Run(context.Background())
+	if !errors.Is(err, ErrStorageFull) || sum.Failed != 0 {
+		t.Fatalf("err %v sum %+v", err, sum)
+	}
+}

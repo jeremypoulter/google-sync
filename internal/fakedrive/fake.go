@@ -51,6 +51,7 @@ type File struct {
 // Server is a fake Drive for one account.
 type Server struct {
 	mu      sync.Mutex
+	quota   Quota
 	prefix  string
 	Email   string
 	files   map[string]*File
@@ -68,6 +69,18 @@ type Server struct {
 
 	client *http.Client
 	conns  atomic.Int64 // open server-side connections
+}
+
+// Quota is what about.get reports as storageQuota. Limit 0 means unlimited.
+type Quota struct {
+	Limit, Usage, UsageInDrive, UsageInDriveTrash int64
+}
+
+// SetQuota sets what about.get reports.
+func (s *Server) SetQuota(q Quota) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.quota = q
 }
 
 // New starts a fake server for an account and returns it with a service.
@@ -359,7 +372,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		id := s.add(&File{Name: in.Name, MimeType: in.MimeType, Parents: s.resolveParents(in.Parents), AppProps: in.AppProperties})
 		writeJSON(w, s.wire(s.files[id]))
 	case r.Method == http.MethodGet && r.URL.Path == "/about":
-		writeJSON(w, map[string]any{"user": map[string]any{"emailAddress": s.Email}})
+		q := map[string]string{
+			"usage":             strconv.FormatInt(s.quota.Usage, 10),
+			"usageInDrive":      strconv.FormatInt(s.quota.UsageInDrive, 10),
+			"usageInDriveTrash": strconv.FormatInt(s.quota.UsageInDriveTrash, 10),
+		}
+		if s.quota.Limit > 0 {
+			q["limit"] = strconv.FormatInt(s.quota.Limit, 10)
+		}
+		writeJSON(w, map[string]any{"storageQuota": q, "user": map[string]string{"emailAddress": s.Email}})
 	case r.Method == http.MethodGet && r.URL.Path == "/changes/startPageToken":
 		writeJSON(w, map[string]any{"startPageToken": strconv.Itoa(len(s.changes) + 1)})
 	case r.Method == http.MethodGet && r.URL.Path == "/changes":

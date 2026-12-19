@@ -34,6 +34,7 @@ Commands:
   signin old|new     Sign in to the old Workspace account or the new account
   sync gmail         Copy the whole mailbox; run again to copy what is new
   sync drive         Copy everything you own in My Drive, with its folders
+  check              Compare the old account's size with the new one's free space
   status             Show signed-in accounts and which M0 checks have passed
   version            Print the version
 
@@ -109,6 +110,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		default:
 			err = usageError("unknown sync service %q: use gmail or drive", args[1])
 		}
+	case "check":
+		err = cmdCheck(ctx, args[1:], stdout)
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)
 	case "status":
