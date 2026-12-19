@@ -359,3 +359,90 @@ func TestIncrementalCopyDeletedDuringSyncIsNotCopiedAgain(t *testing.T) {
 		}
 	}
 }
+
+func TestIncrementalUnreadableParentDoesNotUseAttempts(t *testing.T) {
+	e := setup(t)
+	e.sy.Opt.MaxAttempts = 2
+	ids, _ := e.synced(t)
+	cDst := e.copyOf(t, ids["C"]).ID
+	e.src.Edit(ids["c1"], "c1 v2")
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodGet && r.URL.Path == "/files/"+cDst {
+			return http.StatusBadRequest, "invalid"
+		}
+		return 0, ""
+	})
+	for range 3 {
+		if sum := e.run(t); sum.Updated != 0 {
+			t.Fatalf("%+v", sum)
+		}
+	}
+	it, err := e.db.Get(context.Background(), state.Drive, ids["c1"])
+	if err != nil || it.Attempts != 0 {
+		t.Fatalf("file under an unreadable folder used attempts: %+v %v", it, err)
+	}
+	if it, _ := e.db.Get(context.Background(), state.Drive, ids["C"]); it == nil || it.Status != state.StatusDone {
+		t.Fatalf("folder lost its copy: %+v", it)
+	}
+	e.dst.SetFault(nil)
+	if sum := e.run(t); sum.Updated != 1 {
+		t.Fatalf("after the fault %+v", sum)
+	}
+	if got := e.copyOf(t, ids["c1"]).Content; got != "c1 v2" {
+		t.Fatalf("copy has %q", got)
+	}
+}
+
+func TestIncrementalSourceRevertedAfterEditDuringCopy(t *testing.T) {
+	e := setup(t)
+	id := e.src.AddFile(&fakedrive.File{Name: "x.txt", Content: "v1"})
+	var once sync.Once
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if strings.HasSuffix(r.URL.Path, "/copy") {
+			once.Do(func() { e.src.Edit(id, "v2") })
+		}
+		return 0, ""
+	})
+	if sum := e.run(t); sum.Copied != 1 {
+		t.Fatalf("first run %+v", sum)
+	}
+	e.dst.SetFault(nil)
+	if got := e.copyOf(t, id).Content; got != "v2" {
+		t.Fatalf("fixture: copy has %q, want v2", got)
+	}
+	e.src.Edit(id, "v1") // back to the bytes it had when the copy began
+	e.run(t)
+	if got := e.copyOf(t, id).Content; got != "v1" {
+		t.Fatalf("copy has %q after the source went back to v1", got)
+	}
+}
+
+func TestIncrementalKnownCopyDeletedWhileOlderCopyLive(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	known := e.copyOf(t, ids["b1"])
+	// An older copy whose trashing failed in an earlier run, still tagged.
+	older := e.dst.AddFile(&fakedrive.File{Name: "b1.txt", Content: "b1 older", Parents: known.Parents,
+		AppProps: map[string]string{drivecopy.PropSrcID: ids["b1"], drivecopy.PropSrcModified: known.AppProps[drivecopy.PropSrcModified]},
+		Modified: known.Modified})
+	e.src.Edit(ids["b1"], "edited in old")
+	var once sync.Once
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodGet && r.URL.Path == "/files" && strings.Contains(r.URL.Query().Get("q"), ids["b1"]) {
+			once.Do(func() { e.dst.TrashLocked(known.ID) })
+		}
+		return 0, ""
+	})
+	sum := e.run(t)
+	if sum.DeletedAtDest != 1 || sum.Copied != 0 || sum.Updated != 0 {
+		t.Fatalf("%+v", sum)
+	}
+	if f := e.dst.Get(older); f.Trashed || f.Content != "b1 older" {
+		t.Fatalf("older copy was replaced: %+v", f)
+	}
+	for _, f := range e.dst.Files(false) {
+		if f.Name == "b1.txt" && f.ID != older {
+			t.Fatalf("copied again after the person deleted it: %+v", f)
+		}
+	}
+}

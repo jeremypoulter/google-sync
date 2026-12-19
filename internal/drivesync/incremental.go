@@ -233,6 +233,18 @@ func (w *worker) settleFolder(ctx context.Context, f *drive.File, r *resolver, e
 	return err
 }
 
+// parentUnreadable handles a Drive error while looking up the parent folder
+// p: the daily limit stops the run; anything else marks p as unavailable for
+// this run and returns errFolderMissing (with the cause), so the items in it
+// are blocked without using up their own attempts.
+func (w *worker) parentUnreadable(r *resolver, p string, err error) error {
+	if err = w.quotaOr(err); errors.Is(err, ErrDailyQuota) {
+		return err
+	}
+	r.markFailed(p)
+	return fmt.Errorf("%w: %w", errFolderMissing, err)
+}
+
 func (r *resolver) set(src, dst string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -268,6 +280,9 @@ func (w *worker) dstParentLocked(ctx context.Context, f *drive.File, r *resolver
 	if d, ok := r.cached(p); ok {
 		return d, nil
 	}
+	if r.isFailed(p) {
+		return "", errFolderMissing
+	}
 	it, err := w.s.DB.Get(ctx, state.Drive, p)
 	if err == nil && it.Status == state.StatusDone && it.DstID != "" {
 		if _, inRun := r.changed[p]; !inRun {
@@ -279,7 +294,7 @@ func (w *worker) dstParentLocked(ctx context.Context, f *drive.File, r *resolver
 				r.set(p, it.DstID)
 				return it.DstID, nil
 			case gerr != nil && !isNotFound(gerr):
-				return "", w.folderAPIErr(fmt.Errorf("reading new Drive: %w", gerr))
+				return "", w.parentUnreadable(r, p, fmt.Errorf("reading new Drive: %w", gerr))
 			}
 		}
 	}
@@ -295,7 +310,7 @@ func (w *worker) dstParentLocked(ctx context.Context, f *drive.File, r *resolver
 			return r.top, nil
 		}
 		if err != nil {
-			return "", w.quotaOr(fmt.Errorf("reading old Drive: %w", err))
+			return "", w.parentUnreadable(r, p, fmt.Errorf("reading old Drive: %w", err))
 		}
 	}
 	if pf.MimeType != FolderMime || !pf.OwnedByMe || pf.Trashed {
@@ -481,7 +496,7 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 	if errors.Is(err, errFolderMissing) {
 		// Not a failure of this file: it is tried again, without using up
 		// its attempts, once its folder exists.
-		return w.blocked(ctx, f, errFolderMissing.Error())
+		return w.blocked(ctx, f, err.Error())
 	}
 	if errors.Is(err, ErrDailyQuota) {
 		return err

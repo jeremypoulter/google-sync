@@ -102,9 +102,19 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 	if err != nil {
 		return nil, err
 	}
-	if existing == nil && knownDstID != "" {
-		res.DestID, res.Skipped, res.Gone = knownDstID, true, true
-		return res, nil
+	if knownDstID != "" && (existing == nil || existing.Id != knownDstID) {
+		// Go by the known copy, not whichever tagged copy the search found:
+		// an older copy whose trashing failed may still be live after the
+		// person deleted the one they kept.
+		known, kerr := c.Dst.Files.Get(knownDstID).Fields("id,name,webViewLink,modifiedTime,appProperties,trashed").Context(ctx).Do()
+		switch {
+		case isStatus(kerr, http.StatusNotFound) || (kerr == nil && known.Trashed):
+			res.DestID, res.Skipped, res.Gone = knownDstID, true, true
+			return res, nil
+		case kerr != nil:
+			return nil, fmt.Errorf("checking the known copy %s: %w", knownDstID, kerr)
+		}
+		existing = known
 	}
 	var replace *drive.File // old copy to trash once the new one exists
 	if existing != nil {
@@ -198,12 +208,28 @@ func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID stri
 		return nil, err
 	}
 	res.DestID, res.DestLink = copied.Id, copied.WebViewLink
+	if f.Md5Checksum != "" && copied.Md5Checksum != "" && copied.Md5Checksum != f.Md5Checksum {
+		// The source changed while it was copied, so the copy holds other
+		// bytes than srcMd5 says. Record what it really holds, so a later
+		// return of the source to the old bytes is still seen as a change.
+		if merr := c.fixSrcMD5(ctx, copied.Id, copied.Md5Checksum); merr != nil {
+			res.Warning = fmt.Sprintf("copied, but the file changed during the copy and the copy's record could not be corrected, so a later run may miss a change: %v", merr)
+		}
+	}
 	if replace != nil {
 		if _, terr := c.Dst.Files.Update(replace.Id, &drive.File{Trashed: true}).Context(ctx).Do(); terr != nil {
 			res.Warning = fmt.Sprintf("copied the new version, but could not move the old copy %s to the trash: %v", replace.Id, terr)
 		}
 	}
 	return res, nil
+}
+
+// fixSrcMD5 sets the copy's srcMd5 to md5, the bytes it really holds.
+func (c *Copier) fixSrcMD5(ctx context.Context, destID, md5 string) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, err := c.Dst.Files.Update(destID, &drive.File{AppProperties: map[string]string{PropSrcMD5: md5}}).Context(cctx).Do()
+	return err
 }
 
 // rerecordModified stores the source's current modifiedTime on the copy, both
@@ -421,7 +447,7 @@ func (c *Copier) copyWithRetry(ctx context.Context, srcID string, meta *drive.Fi
 	delay := time.Second
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
-		f, err := c.Dst.Files.Copy(srcID, meta).Fields("id,name,webViewLink").Context(ctx).Do()
+		f, err := c.Dst.Files.Copy(srcID, meta).Fields("id,name,webViewLink,md5Checksum").Context(ctx).Do()
 		if err == nil {
 			return f, nil
 		}
@@ -444,7 +470,7 @@ func (c *Copier) downloadUpload(ctx context.Context, f *drive.File, meta *drive.
 	meta.MimeType = f.MimeType
 	out, err := c.Dst.Files.Create(meta).
 		Media(resp.Body, googleapi.ContentType(f.MimeType)).
-		Fields("id,name,webViewLink").Context(ctx).Do()
+		Fields("id,name,webViewLink,md5Checksum").Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("uploading %q: %w", f.Name, err)
 	}
