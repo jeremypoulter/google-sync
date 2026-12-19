@@ -54,6 +54,8 @@ jobs:
         with:
           go-version-file: go.mod
       # gotestsum is a `tool` in go.mod, so Dependabot keeps it up to date.
+      # -coverpkg counts code run by any package's tests, e.g. drivecopy
+      # exercised through drivesync, not only by its own tests.
       - name: go test
         shell: bash
         run: |
@@ -61,18 +63,13 @@ jobs:
           go tool gotestsum \
             --format testdox \
             --junitfile "test-results/${{ matrix.os }}.xml" \
-            -- -count=1 -coverprofile="test-results/${{ matrix.os }}.cover" ./...
+            -- -count=1 -coverpkg=./... -coverprofile="test-results/${{ matrix.os }}.cover" ./...
       - name: Coverage summary
         if: always()
         shell: bash
         run: |
           if [ -f "test-results/${{ matrix.os }}.cover" ]; then
-            {
-              echo "### Coverage (${{ matrix.os }})"
-              echo '```'
-              go tool cover -func="test-results/${{ matrix.os }}.cover" | tail -1
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            go run ./scripts/covreport "${{ matrix.os }}=test-results/${{ matrix.os }}.cover" >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -81,8 +78,8 @@ jobs:
           path: test-results/
           retention-days: 14
 
-  # Posts the results as a PR comment and check run. Skipped on fork PRs,
-  # where the token is read-only.
+  # Posts the test results and coverage as PR comments and a check run.
+  # Skipped on fork PRs, where the token is read-only.
   test-report:
     name: Test report
     needs: test
@@ -92,11 +89,16 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       issues: read
       checks: write
       pull-requests: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: test-results-*
@@ -107,6 +109,61 @@ jobs:
           check_name: Test results
           comment_mode: always
           compare_to_earlier_commit: true
+
+      # The baseline is the merged coverage saved by the latest green run on
+      # main. Without one the report just leaves out the change column.
+      - name: Fetch coverage from main
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p coverage-base
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.id) \(.head_sha)"') || true
+          read -r run_id sha <<< "$run"
+          [ -n "$run_id" ] || { echo "No green run on main yet."; exit 0; }
+          artifact=$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?name=coverage" \
+            --jq '[.artifacts[] | select(.expired | not)][0].id // empty') || true
+          [ -n "$artifact" ] || { echo "Run $run_id has no coverage artifact."; exit 0; }
+          gh api "repos/$REPO/actions/artifacts/$artifact/zip" > coverage-base.zip
+          unzip -q -o coverage-base.zip -d coverage-base
+          echo "BASE_LABEL=main (${sha::7})" >> "$GITHUB_ENV"
+
+      - name: Coverage report
+        run: |
+          go run ./scripts/covreport \
+            -base coverage-base/merged.cover -base-label "${BASE_LABEL:-main}" \
+            -merged merged.cover \
+            ubuntu=test-results/test-results-ubuntu-latest/ubuntu-latest.cover \
+            windows=test-results/test-results-windows-latest/windows-latest.cover \
+            > coverage.md
+          cat coverage.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Kept longer than the test results so PRs opened after a quiet spell on
+      # main still have a baseline.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: merged.cover
+          retention-days: 90
+
+      # One comment per PR, edited in place on each push.
+      - name: Comment coverage on the PR
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          marker=$(head -1 coverage.md)
+          id=$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@coverage.md > /dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@coverage.md > /dev/null
+          fi
 
   build:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
