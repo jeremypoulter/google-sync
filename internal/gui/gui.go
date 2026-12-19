@@ -63,6 +63,8 @@ type App struct {
 	// signInDone is closed once it has returned.
 	signInCancel context.CancelFunc
 	signInDone   chan struct{}
+	// spaceChecks counts storage checks in progress.
+	spaceChecks int
 	// throttle for progress events
 	lastProgress time.Time
 }
@@ -162,6 +164,10 @@ func (a *App) SignIn(role string) (string, error) {
 		a.mu.Unlock()
 		return "", errors.New("wait for the sync to finish first")
 	}
+	if a.spaceChecks > 0 {
+		a.mu.Unlock()
+		return "", errors.New("wait for the space check to finish first")
+	}
 	prevCancel, prevDone := a.signInCancel, a.signInDone
 	a.signInCancel, a.signInDone = cancel, done
 	a.mu.Unlock()
@@ -220,7 +226,22 @@ type Space struct {
 }
 
 // CheckSpace measures both accounts.
+//
+// It uses the saved sign-ins (and may refresh their tokens), so it does not
+// run while a sign-in is waiting, and a sign-in does not start while it runs.
 func (a *App) CheckSpace() (*Space, error) {
+	a.mu.Lock()
+	if a.signInDone != nil {
+		a.mu.Unlock()
+		return nil, errors.New("finish or cancel the sign-in first")
+	}
+	a.spaceChecks++
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.spaceChecks--
+		a.mu.Unlock()
+	}()
 	sp, err := a.sess.Space(a.ctx)
 	if err != nil {
 		return nil, err

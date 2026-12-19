@@ -141,7 +141,9 @@ func (s *Session) SignIn(ctx context.Context, role config.Role, opt SignInOption
 		LoginHint: opt.LoginHint, Out: out, Timeout: opt.Timeout, OpenBrowser: opt.OpenBrowser,
 	})
 	if err != nil {
+		s.mu.Lock()
 		_ = p.SetCheck(checkFor(role), false, err.Error())
+		s.mu.Unlock()
 		return nil, err
 	}
 	id, err := auth.IdentityFromToken(tok)

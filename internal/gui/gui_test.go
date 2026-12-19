@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"errors"
+	"net/http"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -257,5 +258,55 @@ func TestStopBeforeDriveSaysDriveDidNotStart(t *testing.T) {
 	res := wait(t, rec)
 	if len(res.Results) != 2 || !res.Results[1].Stopped || res.Results[1].Service != "Drive" {
 		t.Fatalf("%+v", res)
+	}
+}
+
+func TestSignInAndSpaceCheckDoNotOverlap(t *testing.T) {
+	t.Setenv("GMIGRATE_CLIENT_ID", "test-client")
+	t.Setenv("GMIGRATE_CLIENT_SECRET", "test-secret")
+	a, rec, g, _ := setup(t)
+
+	// A space check in progress keeps sign-in out.
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	g.SrcDrive.SetFault(func(*http.Request) (int, string) {
+		once.Do(func() { close(entered) })
+		<-release
+		return 0, ""
+	})
+	errc := make(chan error, 1)
+	go func() {
+		_, err := a.CheckSpace()
+		errc <- err
+	}()
+	<-entered
+	if _, err := a.SignIn("old"); err == nil || !strings.Contains(err.Error(), "space check") {
+		t.Fatalf("sign-in during space check: %v", err)
+	}
+	close(release)
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	g.SrcDrive.SetFault(nil)
+
+	// A waiting sign-in keeps the space check out.
+	a.openBrowser = func(string) error { return errors.New("no browser") }
+	go func() {
+		_, err := a.SignIn("old")
+		errc <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for rec.count("signinurl") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("sign-in did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := a.CheckSpace(); err == nil || !strings.Contains(err.Error(), "sign-in") {
+		t.Fatalf("space check during sign-in: %v", err)
+	}
+	a.CancelSignIn()
+	if err := <-errc; err == nil {
+		t.Fatal("cancelled sign-in succeeded")
 	}
 }
