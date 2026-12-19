@@ -8,10 +8,11 @@ personal account, and it copies their data across. It is one way (old to
 new), never deletes anything in the new account, and can be re-run any number
 of times to pick up only what changed.
 
-> **Status: milestone M1 in progress.** Headless only so far: the M0 spike
-> commands ([docs/m0-spike.md](docs/m0-spike.md)), `gmigrate sync gmail` and
-> `gmigrate sync drive` ([docs/sync.md](docs/sync.md)), both incremental.
-> The storage check, run report and wizard GUI follow in M1.
+> **Status: milestone M1 (Gmail and My Drive).** Double-click the exe on
+> Windows for the wizard, or use `gmigrate sync gmail`, `gmigrate sync drive`
+> and `gmigrate check` from a terminal. Both syncs are incremental and
+> resumable; see [docs/sync.md](docs/sync.md). The M0 spike commands are in
+> [docs/m0-spike.md](docs/m0-spike.md).
 
 ## What it will cover
 

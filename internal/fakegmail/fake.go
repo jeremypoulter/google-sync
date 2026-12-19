@@ -56,7 +56,9 @@ type Server struct {
 	// SparseHistory leaves labels out of messageAdded history records, as
 	// Gmail may.
 	SparseHistory bool
-	labelSeq      int
+	// Email is the address users.getProfile reports (default me@example.com).
+	Email    string
+	labelSeq int
 
 	client *http.Client
 	conns  atomic.Int64 // open server-side connections
@@ -307,7 +309,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case r.Method == http.MethodGet && path == prefix+"profile":
-		writeJSON(w, map[string]any{"emailAddress": "me@example.com", "historyId": strconv.FormatUint(s.history, 10)})
+		email := s.Email
+		if email == "" {
+			email = "me@example.com"
+		}
+		writeJSON(w, map[string]any{"emailAddress": email, "historyId": strconv.FormatUint(s.history, 10)})
 	case r.Method == http.MethodGet && path == prefix+"labels":
 		var ls []*gmail.Label
 		for _, l := range s.labels {

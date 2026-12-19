@@ -176,6 +176,16 @@ recoverable message. Record the result in project notes.
 - [ ] Move the exe to a folder with spaces (`C:\Users\<you>\My Tools\`); still works.
 - [ ] Profile is under `%LOCALAPPDATA%\GMigrate\profiles\`.
 - [ ] *(M1)* GUI opens on Windows 11 and Windows 10; readable at 150% scaling.
+      - [ ] Double-click opens only the window (no console left behind);
+            `gmigrate status` from a terminal still prints.
+      - [ ] Sign in to both accounts from the window; Cancel while the
+            browser waits returns to the step.
+      - [ ] Check space, copy Gmail and Drive, press Stop mid-run, copy
+            again: it carries on, and "Open report" opens each CSV.
+      - [ ] Close the window mid-run: the next start carries on, and the
+            run shows as stopped.
+      - [ ] Reopening a profile that has synced starts at "Choose".
+      - [ ] Light and dark Windows themes are both readable.
 - [ ] *(M2)* Scheduled nightly sync runs with the screen locked; log readable.
 - [ ] Linux: `gmigrate-linux-amd64 version`, sign-in and one spike on Ubuntu.
 

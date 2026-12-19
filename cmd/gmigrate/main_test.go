@@ -5,10 +5,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/jeremypoulter/google-sync/internal/config"
-	"github.com/jeremypoulter/google-sync/internal/fakedrive"
-	"github.com/jeremypoulter/google-sync/internal/fakegmail"
 )
 
 func TestHelpAndUsageErrors(t *testing.T) {
@@ -51,26 +47,16 @@ func TestSignInWithoutClient(t *testing.T) {
 	}
 }
 
-func TestSignedInAsChecksTheLiveMailbox(t *testing.T) {
-	_, svc := fakegmail.New(t)
-	ctx := context.Background()
-	got, err := signedInAs(ctx, svc, config.RoleNew, "ME@example.com")
-	if err != nil || got != "me@example.com" {
-		t.Fatalf("matching sign-in: %q %v", got, err)
+func TestReportCommand(t *testing.T) {
+	dir := t.TempDir()
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"report", "--data-dir", dir}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "not synced anything") {
+		t.Fatalf("no runs: code %d, stderr %q", code, errOut.String())
 	}
-	if _, err := signedInAs(ctx, svc, config.RoleNew, "someone@example.com"); err == nil || !strings.Contains(err.Error(), "gmigrate signin new") {
-		t.Fatalf("mismatched sign-in: %v", err)
-	}
-}
-
-func TestDriveSignedInAsChecksTheLiveAccount(t *testing.T) {
-	_, svc := fakedrive.New(t, "me@example.com", "n")
-	ctx := context.Background()
-	got, err := driveSignedInAs(ctx, svc, config.RoleOld, "Me@Example.com")
-	if err != nil || got != "me@example.com" {
-		t.Fatalf("matching sign-in: %q %v", got, err)
-	}
-	if _, err := driveSignedInAs(ctx, svc, config.RoleOld, "other@example.com"); err == nil || !strings.Contains(err.Error(), "gmigrate signin old") {
-		t.Fatalf("mismatched sign-in: %v", err)
+	for _, args := range [][]string{{"report", "abc"}, {"report", "0"}, {"report", "1", "2"}} {
+		errOut.Reset()
+		if code := run(context.Background(), append(args, "--data-dir", dir), &out, &errOut); code != 2 {
+			t.Fatalf("%v: code %d, stderr %q", args, code, errOut.String())
+		}
 	}
 }

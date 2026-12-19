@@ -5,6 +5,23 @@ run as often as you like: each run copies only what is not in the new account
 yet. Stop it at any point (Ctrl+C, closing the window, a crash, losing the
 network) and run the same command again to carry on.
 
+## The window
+
+On Windows, double-click `gmigrate.exe` (or run `gmigrate gui`) to get a
+step-by-step window: welcome, sign in to the old account, sign in to the
+new account, check space, choose what to copy, copy (with progress, a log
+and a Stop button), and a report with a button to open each run's CSV.
+After the first run it opens straight at "Choose", so syncing again is two
+clicks. Several people: start it with `gmigrate gui --profile NAME` from a
+shortcut per person.
+
+It needs Microsoft Edge WebView2, which Windows 10 and 11 already have. The
+window follows the system's light or dark setting.
+
+The commands below do the same from a terminal.
+
+## Commands
+
 Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 
 ```powershell
@@ -101,7 +118,8 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
 - Every run writes a CSV report to the profile's `reports` folder (the path
   is printed at the end): what was copied, updated, skipped, failed, edited
   in both accounts, or deleted in the old account. It opens in Excel or
-  Google Sheets.
+  Google Sheets. `gmigrate report` writes the latest run's report again, and
+  `gmigrate report 3` run 3's (the run number is in the report's name).
 
 ## Where the state lives
 
