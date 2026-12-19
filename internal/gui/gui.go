@@ -57,8 +57,8 @@ type App struct {
 
 	mu      sync.Mutex
 	running context.CancelFunc
-	// finished is closed when the running sync has ended.
-	finished chan struct{}
+	// runs counts started runs until their "done" has been sent.
+	runs sync.WaitGroup
 	// signInCancel stops a sign-in that is waiting for the browser;
 	// signInDone is closed once it has returned.
 	signInCancel context.CancelFunc
@@ -91,11 +91,12 @@ func (a *App) Shutdown(context.Context) {
 	if a.signInCancel != nil {
 		a.signInCancel()
 	}
-	finished := a.finished
 	a.mu.Unlock()
-	if finished == nil {
-		return
-	}
+	finished := make(chan struct{})
+	go func() {
+		a.runs.Wait()
+		close(finished)
+	}()
 	select {
 	case <-finished:
 	case <-time.After(shutdownWait):
@@ -148,6 +149,12 @@ func (a *App) Info() (*Info, error) {
 	return in, nil
 }
 
+// SignInURL is sent with "signinurl" when the browser could not be opened.
+type SignInURL struct {
+	Role string `json:"role"`
+	URL  string `json:"url"`
+}
+
 // SignIn signs in to "old" or "new" in the browser and returns the address.
 // If the browser cannot be opened, a "signinurl" event carries the address
 // to open by hand, and the sign-in keeps waiting for it.
@@ -187,7 +194,7 @@ func (a *App) SignIn(role string) (string, error) {
 	}
 	open := func(u string) error {
 		if err := a.openBrowser(u); err != nil {
-			a.emit.Emit("signinurl", u)
+			a.emit.Emit("signinurl", SignInURL{Role: string(r), URL: u})
 			return err
 		}
 		return nil
@@ -307,14 +314,14 @@ func (a *App) Start(opt Options) error {
 		return errors.New("finish or cancel the sign-in first")
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	finished := make(chan struct{})
-	a.running, a.finished = cancel, finished
+	a.running = cancel
+	a.runs.Add(1)
 	a.mu.Unlock()
 
 	go func() {
-		// finished is closed only after "done" is sent, so Shutdown waits
-		// for the whole run.
-		defer close(finished)
+		// Done only after "done" is sent, so Shutdown waits for every run,
+		// including one still sending its result when another started.
+		defer a.runs.Done()
 		var res RunResult
 		if opt.Gmail {
 			res.Results = append(res.Results, a.runGmail(ctx, opt))

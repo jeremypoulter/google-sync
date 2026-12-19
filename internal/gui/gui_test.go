@@ -240,10 +240,10 @@ func TestSignInShowsTheAddressIfTheBrowserFails(t *testing.T) {
 		t.Fatalf("sign-in: %v", err)
 	}
 	rec.mu.Lock()
-	url, _ := rec.events["signinurl"][0].(string)
+	ev, _ := rec.events["signinurl"][0].(SignInURL)
 	rec.mu.Unlock()
-	if !strings.HasPrefix(url, "https://") {
-		t.Fatalf("url %q", url)
+	if ev.Role != "old" || !strings.HasPrefix(ev.URL, "https://") {
+		t.Fatalf("event %+v", ev)
 	}
 }
 
@@ -308,5 +308,58 @@ func TestSignInAndSpaceCheckDoNotOverlap(t *testing.T) {
 	a.CancelSignIn()
 	if err := <-errc; err == nil {
 		t.Fatal("cancelled sign-in succeeded")
+	}
+}
+
+// blockingEmitter holds the first "done" until released.
+type blockingEmitter struct {
+	inFirst, release chan struct{}
+	once             sync.Once
+	dones            chan struct{}
+}
+
+func (b *blockingEmitter) Emit(event string, _ any) {
+	if event != "done" {
+		return
+	}
+	first := false
+	b.once.Do(func() { first = true })
+	if first {
+		close(b.inFirst)
+		<-b.release
+	}
+	b.dones <- struct{}{}
+}
+
+func TestShutdownWaitsForAnEarlierRunStillReporting(t *testing.T) {
+	a, _, _, _ := setup(t)
+	em := &blockingEmitter{inFirst: make(chan struct{}), release: make(chan struct{}), dones: make(chan struct{}, 2)}
+	a.emit = em
+	if err := a.Start(Options{Gmail: true}); err != nil {
+		t.Fatal(err)
+	}
+	<-em.inFirst
+	// The first run is no longer "running", so a second one can start and
+	// finish while the first is still sending its result.
+	if err := a.Start(Options{Gmail: true}); err != nil {
+		t.Fatal(err)
+	}
+	<-em.dones
+	returned := make(chan struct{})
+	go func() {
+		a.Shutdown(context.Background())
+		close(returned)
+	}()
+	select {
+	case <-returned:
+		t.Fatal("Shutdown returned while the first run was still sending its result")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(em.release)
+	<-em.dones
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Shutdown did not return")
 	}
 }

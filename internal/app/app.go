@@ -166,7 +166,14 @@ func (s *Session) commit(role config.Role, id *auth.Identity, domain string, rec
 		return err
 	}
 	p := s.Profile
-	prevTok, prevTokErr := p.LoadToken(role)
+	// Keep the previous token file's bytes as they are (even if it could
+	// not be read as a token), so it can be put back exactly.
+	path := p.TokenPath(role)
+	prevTok, err := os.ReadFile(path)
+	hadTok := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading the previous sign-in: %w", err)
+	}
 	prevAcct := p.Accounts[role]
 	prevChecks := maps.Clone(p.Checks)
 	if err := p.SaveToken(role, rec); err != nil {
@@ -176,10 +183,14 @@ func (s *Session) commit(role config.Role, id *auth.Identity, domain string, rec
 	p.Accounts[role] = &profile.Account{Email: id.Email, Domain: id.HostedDomain, SignedInAt: rec.ObtainedAt}
 	if err := p.SetCheck(checkFor(role), true, id.Email); err != nil {
 		p.Accounts[role], p.Checks = prevAcct, prevChecks
-		if prevTokErr == nil {
-			_ = p.SaveToken(role, prevTok)
-		} else {
-			_ = os.Remove(p.TokenPath(role))
+		var rerr error
+		if hadTok {
+			rerr = writeFileAtomic(path, prevTok)
+		} else if rerr = os.Remove(path); errors.Is(rerr, os.ErrNotExist) {
+			rerr = nil
+		}
+		if rerr != nil {
+			return fmt.Errorf("saving the sign-in: %w; ALSO could not put back the previous sign-in (%v), so sign in to the %s account again", err, rerr, role)
 		}
 		return fmt.Errorf("saving the sign-in: %w (nothing was changed)", err)
 	}
@@ -224,6 +235,29 @@ func (s *Session) accept(role config.Role, id *auth.Identity, domain string) err
 	}
 	if n > 0 {
 		return fmt.Errorf("%s still has %d temporary Drive shares to remove; sync Drive as %s first, then switch accounts", a.Email, n, a.Email)
+	}
+	return nil
+}
+
+// writeFileAtomic replaces path with b, so a failure leaves the old file.
+func writeFileAtomic(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".restore-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }

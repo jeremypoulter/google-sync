@@ -81,10 +81,12 @@ async function refresh() {
   render();
 }
 
-function onSignInURL(url) {
-  const box = $("section.active [data-signin-url]");
+// The address goes on its own account's step, whichever step is showing,
+// so it is there when the person comes back to it.
+function onSignInURL(ev) {
+  const box = $(`section[data-step="${ev.role}"] [data-signin-url]`);
   if (!box) return;
-  $("code", box).textContent = url;
+  $("code", box).textContent = ev.url;
   box.hidden = false;
 }
 

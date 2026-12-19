@@ -308,3 +308,28 @@ func TestReportOfAnUnfinishedRunIsWrittenBeside(t *testing.T) {
 		t.Fatalf("%q %v", path, err)
 	}
 }
+
+func TestFailedSignInSaveKeepsAnUnreadableToken(t *testing.T) {
+	w := newWorld(t)
+	p := w.sess.Profile
+	path := p.TokenPath(config.RoleOld)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	junk := []byte("not a token this build can read")
+	if err := os.WriteFile(path, junk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(p.Dir, "profile.json.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := &auth.Identity{Email: "other@family.example", HostedDomain: "family.example"}
+	rec := &tokenstore.Record{Token: &oauth2.Token{RefreshToken: "other-account"}, ObtainedAt: time.Now().UTC()}
+	err := w.sess.commit(config.RoleOld, id, "", rec)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("commit: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, junk) {
+		t.Fatalf("token file %q %v", got, err)
+	}
+}
