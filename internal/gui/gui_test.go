@@ -3,8 +3,8 @@ package gui
 import (
 	"context"
 	"errors"
-	"net/http"
 	"io/fs"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
