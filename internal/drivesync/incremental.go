@@ -20,7 +20,7 @@ import (
 const changeFields = listFields + ",ownedByMe"
 
 // dstFields are the fields read from a copy to decide what to update.
-const dstFields = "id,name,parents,modifiedTime,md5Checksum,trashed,appProperties"
+const dstFields = "id,name,parents,modifiedTime,md5Checksum,trashed,appProperties,version"
 
 // incremental applies the old Drive's changes since the cursor:
 //   - new files and folders are copied;
@@ -375,7 +375,7 @@ func (w *worker) ensureFolderLocked(ctx context.Context, f *drive.File, r *resol
 			return "", err
 		}
 		cur = created
-	} else if moved, err := w.place(ctx, cur, f.Name, parent, ""); err != nil {
+	} else if moved, err := w.place(ctx, cur, f.Name, parent, "", ""); err != nil {
 		if errors.Is(err, ErrDailyQuota) {
 			return "", err
 		}
@@ -394,14 +394,20 @@ func (w *worker) ensureFolderLocked(ctx context.Context, f *drive.File, r *resol
 // set, the copy's modifiedTime and srcModified are set to it in the same
 // update, so an untouched copy still counts as untouched. It returns a
 // description of what changed, or "".
-func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcModified string) (string, error) {
+//
+// Drive has no conditional update, so if srcModified is set and the copy
+// turns out to have changed between reading cur and this update (another
+// md5, or for Google Docs a version that moved by more than this update),
+// srcModified is set apart from modifiedTime again, so the edit still
+// counts: a later source edit reports a conflict instead of replacing it.
+func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcModified, srcMD5 string) (string, error) {
 	var what []string
 	patch := &drive.File{}
 	if cur.Name != name {
 		patch.Name = name
 		what = append(what, fmt.Sprintf("renamed from %q", cur.Name))
 	}
-	call := w.s.Dst.Files.Update(cur.Id, patch).Fields("id")
+	call := w.s.Dst.Files.Update(cur.Id, patch).Fields("id,md5Checksum,version")
 	if !slices.Contains(cur.Parents, parent) {
 		call = call.AddParents(parent)
 		if len(cur.Parents) > 0 {
@@ -415,11 +421,38 @@ func (w *worker) place(ctx context.Context, cur *drive.File, name, parent, srcMo
 	if srcModified != "" {
 		patch.ModifiedTime = srcModified
 		patch.AppProperties = map[string]string{drivecopy.PropSrcModified: srcModified}
+		if srcMD5 != "" {
+			patch.AppProperties[drivecopy.PropSrcMD5] = srcMD5
+		}
 	}
-	if _, err := call.Context(ctx).Do(); err != nil {
+	after, err := call.Context(ctx).Do()
+	if err != nil {
 		return "", w.quotaOr(fmt.Errorf("updating %q in the new account: %w", name, err))
 	}
+	if srcModified != "" && editedMeanwhile(cur, after) {
+		if _, err := w.s.Dst.Files.Update(cur.Id, &drive.File{
+			AppProperties: map[string]string{drivecopy.PropSrcModified: editedMark + srcModified},
+		}).Fields("id").Context(ctx).Do(); err != nil {
+			return "", w.quotaOr(fmt.Errorf("marking %q as edited in the new account: %w", name, err))
+		}
+	}
 	return joinWords(what), nil
+}
+
+// editedMark prefixes srcModified on a copy found edited while it was being
+// updated; it never equals a modifiedTime, so the copy counts as edited.
+const editedMark = "edited-"
+
+// editedMeanwhile reports whether the copy changed between reading before
+// and the update that returned after.
+func editedMeanwhile(before, after *drive.File) bool {
+	if before.Md5Checksum != "" || after.Md5Checksum != "" {
+		return before.Md5Checksum != after.Md5Checksum
+	}
+	// Google Docs have no md5. Our update moves the version once; any more
+	// means another change too. If Drive ever counts one update as more,
+	// this errs towards reporting a conflict, never towards overwriting.
+	return before.Version != 0 && after.Version > before.Version+1
 }
 
 // changedFile handles one changed (or new) source file.
@@ -468,28 +501,27 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 			w.already.Add(1)
 			return nil
 		}
-		w.deletedDst.Add(1)
-		// The warning first: if saving the status then fails, the change is
-		// read again and warned about twice, rather than never.
-		if err := db.AddEvent(ctx, w.runID, state.Event{Kind: state.EventWarning, SrcID: f.Id, Name: f.Name,
-			Detail: "changed in the old account, but its copy was deleted in the new account; left deleted"}); err != nil {
-			return err
-		}
-		it.Status, it.LastError = state.StatusSkipped, "deleted in the new account"
-		return db.Put(ctx, *it)
+		return w.leftDeleted(ctx, f, it)
 	}
 	if err != nil {
 		return w.fail(ctx, f, err)
 	}
 
+	// Same content as the copy, or as the source was when last synced
+	// (srcMd5): then only a rename or move is left to mirror, even if the
+	// copy itself was edited since.
 	sameContent := f.ModifiedTime == it.SrcVersion ||
-		(f.Md5Checksum != "" && f.Md5Checksum == cur.Md5Checksum)
+		(f.Md5Checksum != "" && (f.Md5Checksum == cur.Md5Checksum ||
+			f.Md5Checksum == cur.AppProperties[drivecopy.PropSrcMD5]))
 	if !sameContent {
-		// Content changed: CopyTo re-copies an untouched copy into the right
-		// folder with the new name, or reports a conflict.
-		res, err := w.copy(ctx, f, parent)
+		// Content changed: CopyOver re-copies an untouched copy into the
+		// right folder with the new name, or reports a conflict.
+		res, err := w.copyOver(ctx, f, parent, it.DstID)
 		if err != nil || res == nil {
 			return err
+		}
+		if res.Gone {
+			return w.leftDeleted(ctx, f, it)
 		}
 		return w.record(ctx, f, res)
 	}
@@ -501,7 +533,7 @@ func (w *worker) changedFile(ctx context.Context, f *drive.File, r *resolver) er
 	if untouched {
 		stamp = f.ModifiedTime
 	}
-	what, err := w.place(ctx, cur, f.Name, parent, stamp)
+	what, err := w.place(ctx, cur, f.Name, parent, stamp, f.Md5Checksum)
 	if err != nil {
 		return w.fail(ctx, f, err)
 	}
@@ -527,10 +559,30 @@ func (w *worker) copyNew(ctx context.Context, f *drive.File, parent string) erro
 	return w.record(ctx, f, res)
 }
 
+// leftDeleted reports a copy the person deleted in the new account, which
+// is left deleted.
+func (w *worker) leftDeleted(ctx context.Context, f *drive.File, it *state.Item) error {
+	w.deletedDst.Add(1)
+	// The warning first: if saving the status then fails, the change is
+	// read again and warned about twice, rather than never.
+	if err := w.s.DB.AddEvent(ctx, w.runID, state.Event{Kind: state.EventWarning, SrcID: f.Id, Name: f.Name,
+		Detail: "changed in the old account, but its copy was deleted in the new account; left deleted"}); err != nil {
+		return err
+	}
+	it.Status, it.LastError = state.StatusSkipped, "deleted in the new account"
+	return w.s.DB.Put(ctx, *it)
+}
+
 // copy runs CopyTo and counts a share left behind. A nil result with a nil
 // error means the failure was recorded.
 func (w *worker) copy(ctx context.Context, f *drive.File, parent string) (*drivecopy.Result, error) {
-	res, err := w.cp.CopyTo(ctx, f.Id, parent)
+	return w.copyOver(ctx, f, parent, "")
+}
+
+// copyOver is copy for a file whose copy is known to be knownDstID; see
+// drivecopy.Copier.CopyOver.
+func (w *worker) copyOver(ctx context.Context, f *drive.File, parent, knownDstID string) (*drivecopy.Result, error) {
+	res, err := w.cp.CopyOver(ctx, f.Id, parent, knownDstID)
 	var cleanup *drivecopy.CleanupError
 	if errors.As(err, &cleanup) {
 		// The share is in the state's share record, and the next run

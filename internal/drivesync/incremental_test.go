@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jeremypoulter/google-sync/internal/drivecopy"
@@ -273,5 +275,87 @@ func TestIncrementalSourceDeletionReportedOnce(t *testing.T) {
 	}
 	if sum := e.run(t); sum.DeletedAtSource != 0 {
 		t.Fatalf("reported again: %+v", sum)
+	}
+}
+
+func TestIncrementalRenameMirroredAfterCopyEdited(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	cp := e.copyOf(t, ids["b1"])
+	e.dst.Edit(cp.ID, "edited in new")
+	e.src.Rename(ids["b1"], "b1-renamed.txt")
+
+	sum := e.run(t)
+	if sum.Conflicts != 0 || sum.Updated != 1 {
+		t.Fatalf("%+v", sum)
+	}
+	got := e.dst.Get(cp.ID)
+	if got.Name != "b1-renamed.txt" || got.Content != "edited in new" || got.Trashed {
+		t.Fatalf("copy %+v", got)
+	}
+	// The copy still counts as edited: a later source edit is a conflict.
+	e.src.Edit(ids["b1"], "edited in old")
+	if sum := e.run(t); sum.Conflicts != 1 || sum.Updated != 0 {
+		t.Fatalf("after source edit %+v", sum)
+	}
+	if got := e.dst.Get(cp.ID); got.Content != "edited in new" || got.Trashed {
+		t.Fatalf("copy overwritten: %+v", got)
+	}
+}
+
+func TestIncrementalCopyEditedDuringMoveStillCounts(t *testing.T) {
+	for _, tc := range []struct{ name, key string }{{"file", "b1"}, {"Doc", "plan"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			ids, _ := e.synced(t)
+			cp := e.copyOf(t, ids[tc.key])
+			// A move keeps the source's modifiedTime, so even a Doc is
+			// moved in place rather than copied again.
+			e.src.Move(ids[tc.key], ids["A"])
+			var once sync.Once
+			e.dst.SetFault(func(r *http.Request) (int, string) {
+				if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/"+cp.ID) {
+					// The person edits the copy after we read it.
+					once.Do(func() { e.dst.EditLocked(cp.ID, "edited in new") })
+				}
+				return 0, ""
+			})
+			e.run(t)
+			e.dst.SetFault(nil)
+			if got := e.dst.Get(cp.ID); got.Trashed || !slices.Contains(got.Parents, e.copyOf(t, ids["A"]).ID) {
+				t.Fatalf("move not mirrored: %+v", got)
+			}
+			e.src.Edit(ids[tc.key], "edited in old")
+			if sum := e.run(t); sum.Conflicts != 1 || sum.Updated != 0 {
+				t.Fatalf("after source edit %+v", sum)
+			}
+			if got := e.dst.Get(cp.ID); got.Content != "edited in new" || got.Trashed {
+				t.Fatalf("copy overwritten: %+v", got)
+			}
+		})
+	}
+}
+
+func TestIncrementalCopyDeletedDuringSyncIsNotCopiedAgain(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	cp := e.copyOf(t, ids["b1"])
+	e.src.Edit(ids["b1"], "edited in old")
+	var once sync.Once
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		// The person trashes the copy just before the copier looks for it.
+		if r.Method == http.MethodGet && r.URL.Path == "/files" && strings.Contains(r.URL.Query().Get("q"), ids["b1"]) {
+			once.Do(func() { e.dst.TrashLocked(cp.ID) })
+		}
+		return 0, ""
+	})
+	sum := e.run(t)
+	if sum.DeletedAtDest != 1 || sum.Copied != 0 || sum.Updated != 0 {
+		t.Fatalf("%+v", sum)
+	}
+	for _, f := range e.dst.Files(false) {
+		if f.Name == "b1.txt" {
+			t.Fatalf("copied again after the person deleted it: %+v", f)
+		}
 	}
 }

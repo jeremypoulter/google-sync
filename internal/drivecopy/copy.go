@@ -29,6 +29,10 @@ import (
 const (
 	PropSrcID       = "srcId"
 	PropSrcModified = "srcModified"
+	// PropSrcMD5 is the source's md5 when the copy was made or last
+	// matched, so a later rename of an unchanged source can be told from an
+	// edit even if the copy was edited since.
+	PropSrcMD5 = "srcMd5"
 )
 
 // Result reports what happened to one file.
@@ -46,6 +50,9 @@ type Result struct {
 	Warning string
 	// Conflict is true when Warning is about both sides being edited.
 	Conflict bool
+	// Gone is true when CopyOver found the known copy deleted in the new
+	// account; nothing was copied.
+	Gone bool
 	// SrcModified is the source modifiedTime recorded on the copy: the
 	// value after the temporary share was removed, which itself moves it.
 	SrcModified string
@@ -73,7 +80,15 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 
 // CopyTo copies one file by its source ID into the given destination folder
 // ("" means My Drive). An existing copy is left where it is.
-func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Result, err error) {
+func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (*Result, error) {
+	return c.CopyOver(ctx, srcID, dstFolder, "")
+}
+
+// CopyOver is CopyTo for a file whose copy is known to be knownDstID. If
+// that copy has gone from the new account by the time it is looked for,
+// nothing is copied and the result has Gone set: the person deleted it, and
+// a deleted copy is left deleted.
+func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID string) (res *Result, err error) {
 	f, err := c.Src.Files.Get(srcID).Fields(srcFields).SupportsAllDrives(true).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("reading source file %s: %w", srcID, err)
@@ -86,6 +101,10 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 	existing, err := c.FindCopy(ctx, f.Id)
 	if err != nil {
 		return nil, err
+	}
+	if existing == nil && knownDstID != "" {
+		res.DestID, res.Skipped, res.Gone = knownDstID, true, true
+		return res, nil
 	}
 	var replace *drive.File // old copy to trash once the new one exists
 	if existing != nil {
@@ -118,6 +137,9 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 			PropSrcID:       f.Id,
 			PropSrcModified: f.ModifiedTime,
 		},
+	}
+	if f.Md5Checksum != "" {
+		meta.AppProperties[PropSrcMD5] = f.Md5Checksum
 	}
 	// Always name the parent: without one, files.copy may put the copy in
 	// the source's folder (and inherit its sharing) if the new account can

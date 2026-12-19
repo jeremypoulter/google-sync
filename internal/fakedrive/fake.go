@@ -43,6 +43,7 @@ type File struct {
 	CopyDisabled bool
 	Revisions    int       // content revisions; Edit adds one
 	RevTime      time.Time // newest revision's time; Edit moves it
+	Version      int64     // goes up with every change, as in Drive
 }
 
 // Server is a fake Drive for one account.
@@ -96,7 +97,12 @@ func (s *Server) tick() time.Time {
 	return s.clock
 }
 
-func (s *Server) changed(id string) { s.changes = append(s.changes, id) }
+func (s *Server) changed(id string) {
+	s.changes = append(s.changes, id)
+	if f, ok := s.files[id]; ok {
+		f.Version++
+	}
+}
 
 // SetFault installs a function asked before each request (with the server
 // locked); a non-zero status makes it answer with that status and reason.
@@ -149,6 +155,12 @@ func (s *Server) add(f *File) string {
 func (s *Server) Edit(id, content string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.EditLocked(id, content)
+}
+
+// EditLocked is Edit for use inside a fault hook, which runs with the
+// server already locked.
+func (s *Server) EditLocked(id, content string) {
 	f := s.files[id]
 	f.Content, f.Modified = content, s.tick()
 	f.Revisions++
@@ -183,6 +195,11 @@ func (s *Server) Move(id, parent string) {
 func (s *Server) Trash(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.TrashLocked(id)
+}
+
+// TrashLocked is Trash for use inside a fault hook.
+func (s *Server) TrashLocked(id string) {
 	s.files[id].Trashed = true
 	s.changed(id)
 }
@@ -265,7 +282,7 @@ func (s *Server) wire(f *File) *drive.File {
 	}
 	return &drive.File{
 		Id: f.ID, Name: f.Name, MimeType: f.MimeType, Parents: f.Parents,
-		ModifiedTime: f.Modified.Format(time.RFC3339Nano), Md5Checksum: f.MD5, Size: f.Size,
+		ModifiedTime: f.Modified.Format(time.RFC3339Nano), Md5Checksum: f.MD5, Size: f.Size, Version: f.Version,
 		Trashed: f.Trashed, AppProperties: f.AppProps, OwnedByMe: !f.NotOwned,
 		Owners:       []*drive.User{{EmailAddress: owner, Me: !f.NotOwned}},
 		WebViewLink:  "https://drive.example/" + f.ID,
