@@ -270,7 +270,7 @@ func mainErr(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fl.NArg() == 0 {
-		return errors.New("usage: covreport [flags] label=profile...")
+		return errors.New("usage: covreport [flags] label=profile [label=profile ...]")
 	}
 
 	var skip *regexp.Regexp
