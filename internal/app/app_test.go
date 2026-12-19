@@ -6,9 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 
 	"github.com/jeremypoulter/google-sync/internal/auth"
@@ -18,6 +21,7 @@ import (
 	"github.com/jeremypoulter/google-sync/internal/fakegoogle"
 	"github.com/jeremypoulter/google-sync/internal/profile"
 	"github.com/jeremypoulter/google-sync/internal/state"
+	"github.com/jeremypoulter/google-sync/internal/tokenstore"
 )
 
 const gb = 1_000_000_000
@@ -259,5 +263,48 @@ func TestSaveReportEvenWithoutEvents(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFailedSignInSaveChangesNothing(t *testing.T) {
+	w := newWorld(t)
+	p := w.sess.Profile
+	oldRec := &tokenstore.Record{Token: &oauth2.Token{RefreshToken: "old-account"}, ObtainedAt: time.Now().UTC()}
+	if err := p.SaveToken(config.RoleOld, oldRec); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where profile.json.tmp goes makes the profile save fail.
+	if err := os.Mkdir(filepath.Join(p.Dir, "profile.json.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := &auth.Identity{Email: "other@family.example", HostedDomain: "family.example"}
+	rec := &tokenstore.Record{Token: &oauth2.Token{RefreshToken: "other-account"}, ObtainedAt: time.Now().UTC()}
+	if err := w.sess.commit(config.RoleOld, id, "", rec); err == nil {
+		t.Fatal("commit succeeded")
+	}
+	if got := w.sess.Email(config.RoleOld); got != fakegoogle.OldEmail {
+		t.Fatalf("account changed to %s", got)
+	}
+	tok, err := p.LoadToken(config.RoleOld)
+	if err != nil || tok.Token.RefreshToken != "old-account" {
+		t.Fatalf("token %+v %v", tok, err)
+	}
+}
+
+func TestReportOfAnUnfinishedRunIsWrittenBeside(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	db, err := state.Open(w.sess.Profile.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.StartRun(ctx, state.Gmail)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := w.sess.Report(ctx, id)
+	if err != nil || !strings.HasSuffix(path, "-so-far.csv") {
+		t.Fatalf("%q %v", path, err)
 	}
 }

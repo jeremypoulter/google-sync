@@ -2,6 +2,7 @@ package gui
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -210,4 +211,51 @@ func TestShutdownWaitsForTheRun(t *testing.T) {
 	}
 	g.SrcMail.Settle(t)
 	g.DstMail.Settle(t)
+}
+
+func TestSignInShowsTheAddressIfTheBrowserFails(t *testing.T) {
+	t.Setenv("GMIGRATE_CLIENT_ID", "test-client")
+	t.Setenv("GMIGRATE_CLIENT_SECRET", "test-secret")
+	a, rec, _, _ := setup(t)
+	a.openBrowser = func(string) error { return errors.New("no browser") }
+	errc := make(chan error, 1)
+	go func() {
+		_, err := a.SignIn("old")
+		errc <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for rec.count("signinurl") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no signinurl event")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// While the sign-in waits, a sync cannot start.
+	if err := a.Start(Options{Gmail: true}); err == nil || !strings.Contains(err.Error(), "sign-in") {
+		t.Fatalf("start during sign-in: %v", err)
+	}
+	a.CancelSignIn()
+	if err := <-errc; err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("sign-in: %v", err)
+	}
+	rec.mu.Lock()
+	url, _ := rec.events["signinurl"][0].(string)
+	rec.mu.Unlock()
+	if !strings.HasPrefix(url, "https://") {
+		t.Fatalf("url %q", url)
+	}
+}
+
+func TestStopBeforeDriveSaysDriveDidNotStart(t *testing.T) {
+	a, rec, _, _ := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.Startup(ctx)
+	if err := a.Start(Options{Gmail: true, Drive: true}); err != nil {
+		t.Fatal(err)
+	}
+	res := wait(t, rec)
+	if len(res.Results) != 2 || !res.Results[1].Stopped || res.Results[1].Service != "Drive" {
+		t.Fatalf("%+v", res)
+	}
 }

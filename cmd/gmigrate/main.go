@@ -76,9 +76,10 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// Double-clicked in Explorer: open the window instead of printing help.
+	explorer := false
 	if len(args) == 0 && startedFromExplorer() {
 		hideConsole()
-		args = []string{"gui"}
+		args, explorer = []string{"gui"}, true
 	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Fprint(stdout, usage)
@@ -134,6 +135,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if explorer {
+		// The console is gone, so stderr reaches nobody.
+		showStartupError(err.Error())
 	}
 	fmt.Fprintln(stderr, "error:", err)
 	var ue usageErr

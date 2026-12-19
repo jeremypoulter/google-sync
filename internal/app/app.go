@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,8 +39,8 @@ type Session struct {
 	Profile    *profile.Profile
 	ClientFile string
 
-	// mu guards Profile.GmailLabelPrefix, which a sync sets while a GUI
-	// may be reading it.
+	// mu guards the profile's accounts, checks and label prefix, which a
+	// sign-in or a sync changes while a GUI may be reading them.
 	mu sync.Mutex
 	// newClients builds API clients; tests replace it.
 	newClients func(ctx context.Context) (src, dst option.ClientOption, err error)
@@ -62,6 +63,8 @@ func WithClients(p *profile.Profile, fn func(ctx context.Context) (src, dst opti
 
 // Email returns the signed-in address for a role, or "".
 func (s *Session) Email(r config.Role) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if a := s.Profile.Accounts[r]; a != nil {
 		return a.Email
 	}
@@ -78,7 +81,7 @@ func (e ErrNotSignedIn) Error() string {
 // Clients returns API client options for both accounts.
 func (s *Session) Clients(ctx context.Context) (src, dst option.ClientOption, err error) {
 	for _, r := range []config.Role{config.RoleOld, config.RoleNew} {
-		if s.Profile.Accounts[r] == nil {
+		if s.Email(r) == "" {
 			return nil, nil, ErrNotSignedIn{r}
 		}
 	}
@@ -145,19 +148,40 @@ func (s *Session) SignIn(ctx context.Context, role config.Role, opt SignInOption
 	if err != nil {
 		return nil, err
 	}
-	if err := s.Accept(role, id, opt.Domain); err != nil {
-		return nil, err
-	}
-	p.ResetChecksForSignIn(role, id.Email)
-	now := time.Now().UTC()
-	if err := p.SaveToken(role, &tokenstore.Record{Token: tok, ObtainedAt: now}); err != nil {
-		return nil, err
-	}
-	p.Accounts[role] = &profile.Account{Email: id.Email, Domain: id.HostedDomain, SignedInAt: now}
-	if err := p.SetCheck(checkFor(role), true, id.Email); err != nil {
+	if err := s.commit(role, id, opt.Domain, &tokenstore.Record{Token: tok, ObtainedAt: time.Now().UTC()}); err != nil {
 		return nil, err
 	}
 	return id, nil
+}
+
+// commit makes a checked identity and its token the profile's account for
+// role. The token and profile.json change together: if saving the profile
+// fails, the previous token, account and checks are put back.
+func (s *Session) commit(role config.Role, id *auth.Identity, domain string, rec *tokenstore.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.accept(role, id, domain); err != nil {
+		return err
+	}
+	p := s.Profile
+	prevTok, prevTokErr := p.LoadToken(role)
+	prevAcct := p.Accounts[role]
+	prevChecks := maps.Clone(p.Checks)
+	if err := p.SaveToken(role, rec); err != nil {
+		return err
+	}
+	p.ResetChecksForSignIn(role, id.Email)
+	p.Accounts[role] = &profile.Account{Email: id.Email, Domain: id.HostedDomain, SignedInAt: rec.ObtainedAt}
+	if err := p.SetCheck(checkFor(role), true, id.Email); err != nil {
+		p.Accounts[role], p.Checks = prevAcct, prevChecks
+		if prevTokErr == nil {
+			_ = p.SaveToken(role, prevTok)
+		} else {
+			_ = os.Remove(p.TokenPath(role))
+		}
+		return fmt.Errorf("saving the sign-in: %w (nothing was changed)", err)
+	}
+	return nil
 }
 
 // Accept checks that a newly signed-in identity may become the profile's
@@ -165,6 +189,12 @@ func (s *Session) SignIn(ctx context.Context, role config.Role, opt SignInOption
 // address, and (for a switch of old account) no temporary shares from the
 // previous one still to remove.
 func (s *Session) Accept(role config.Role, id *auth.Identity, domain string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accept(role, id, domain)
+}
+
+func (s *Session) accept(role config.Role, id *auth.Identity, domain string) error {
 	p := s.Profile
 	if err := auth.CheckRole(role, id, domain); err != nil {
 		return fmt.Errorf("wrong account: %w. Nothing was saved; sign in again and pick the other account", err)
@@ -321,6 +351,23 @@ func (s *Session) Report(ctx context.Context, runID int64) (string, error) {
 		return "", err
 	}
 	defer func() { _ = db.Close() }()
+	run, err := db.GetRun(ctx, runID)
+	if errors.Is(err, state.ErrNotFound) {
+		return "", fmt.Errorf("there is no run %d in this profile", runID)
+	}
+	if err != nil {
+		return "", err
+	}
+	if run.Outcome == state.OutcomeRunning {
+		// It may still be copying, and would write its own report at the
+		// end; or it was cut off by a crash. Either way, write what it has
+		// so far beside the final report, never over it.
+		events, err := db.Events(ctx, runID)
+		if err != nil {
+			return "", fmt.Errorf("reading the run report: %w", err)
+		}
+		return report.SaveAs(s.Profile.Dir, run, events, "-so-far")
+	}
 	return saveReport(ctx, s.Profile.Dir, db, runID)
 }
 
@@ -353,26 +400,28 @@ type Result[T any] struct {
 	ReportErr error
 	// GaveUp lists the items no longer retried, with their last error.
 	GaveUp []state.Item
+	// GaveUpErr is set if they could not be listed.
+	GaveUpErr error
 }
 
 // finish writes the run's report and lists the items given up on.
-func (s *Session) finish(ctx context.Context, db *state.DB, runID int64, service string, maxAttempts, gaveUp int) (path string, items []state.Item, reportErr error) {
+func (s *Session) finish(ctx context.Context, db *state.DB, runID int64, service string, maxAttempts, gaveUp int) (path string, reportErr error, items []state.Item, listErr error) {
 	// The context may be cancelled (Stop); the report must still be written.
 	ctx = context.WithoutCancel(ctx)
 	path, reportErr = saveReport(ctx, s.Profile.Dir, db, runID)
 	if gaveUp == 0 {
-		return path, nil, reportErr
+		return path, reportErr, nil, nil
 	}
 	failed, err := db.Failed(ctx, service, 0)
 	if err != nil {
-		return path, nil, reportErr
+		return path, reportErr, nil, fmt.Errorf("listing them: %w", err)
 	}
 	for _, it := range failed {
 		if it.Attempts >= maxAttempts {
 			items = append(items, it)
 		}
 	}
-	return path, items, reportErr
+	return path, reportErr, items, nil
 }
 
 // ErrLabelPrefixChange is returned when a different Gmail label prefix is
@@ -478,7 +527,7 @@ func (s *Session) SyncGmail(ctx context.Context, opt GmailOptions) (*Result[gmai
 	sum, err := sy.Run(ctx)
 	res := &Result[gmailsync.Summary]{Summary: sum}
 	if sum != nil {
-		res.Report, res.GaveUp, res.ReportErr = s.finish(ctx, db, sum.RunID, state.Gmail, gmailsync.DefaultMaxAttempts, sum.GaveUp)
+		res.Report, res.ReportErr, res.GaveUp, res.GaveUpErr = s.finish(ctx, db, sum.RunID, state.Gmail, gmailsync.DefaultMaxAttempts, sum.GaveUp)
 	}
 	return res, err
 }
@@ -553,7 +602,7 @@ func (s *Session) SyncDrive(ctx context.Context, opt DriveOptions) (*Result[driv
 	sum, err := sy.Run(ctx)
 	res := &Result[drivesync.Summary]{Summary: sum}
 	if sum != nil {
-		res.Report, res.GaveUp, res.ReportErr = s.finish(ctx, db, sum.RunID, state.Drive, drivesync.DefaultMaxAttempts, sum.GaveUp)
+		res.Report, res.ReportErr, res.GaveUp, res.GaveUpErr = s.finish(ctx, db, sum.RunID, state.Drive, drivesync.DefaultMaxAttempts, sum.GaveUp)
 	}
 	return res, err
 }

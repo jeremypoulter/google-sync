@@ -79,3 +79,14 @@ func startedFromExplorer() bool {
 // hideConsole closes the console window a double-click opened, so only the
 // GUI shows.
 func hideConsole() { _, _, _ = procFreeConsole.Call() }
+
+// showStartupError shows an error in a message box, for when the window
+// could not open after a double-click and there is no console to print to.
+func showStartupError(msg string) {
+	title, _ := windows.UTF16PtrFromString("GMigrate could not start")
+	text, err := windows.UTF16PtrFromString(msg)
+	if err != nil {
+		return
+	}
+	_, _ = windows.MessageBox(0, text, title, windows.MB_OK|windows.MB_ICONERROR)
+}

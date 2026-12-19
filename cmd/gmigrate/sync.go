@@ -93,11 +93,13 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d messages failed on every attempt and are no longer retried:\n", sum.GaveUp)
-			printGaveUp(out, res.GaveUp, "message")
+			printGaveUp(out, res.GaveUp, res.GaveUpErr, "message")
 		}
 	}
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) && res != nil && res.Summary != nil:
+		// A run was recorded and stopped cleanly; before that, a cancel
+		// is just an error.
 		fmt.Fprintln(out, "Stopped. Run the same command again to carry on where it left off.")
 		return nil
 	case err != nil:
@@ -125,7 +127,11 @@ func printReport(out io.Writer, path string, err error) {
 
 // printGaveUp lists items that are no longer retried, with their last
 // error, so they can be found and copied by hand.
-func printGaveUp(out io.Writer, items []state.Item, what string) {
+func printGaveUp(out io.Writer, items []state.Item, err error, what string) {
+	if err != nil {
+		fmt.Fprintf(out, "  (could not list them: %v)\n", err)
+		return
+	}
 	for _, it := range items {
 		fmt.Fprintf(out, "  %s %s: %s\n", what, it.SrcID, it.LastError)
 	}
@@ -186,14 +192,16 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if sum.GaveUp > 0 {
 			fmt.Fprintf(out, "%d files failed on every attempt and are no longer retried:\n", sum.GaveUp)
-			printGaveUp(out, res.GaveUp, "file")
+			printGaveUp(out, res.GaveUp, res.GaveUpErr, "file")
 		}
 		if sum.SharesLeft > 0 {
 			fmt.Fprintf(out, "%d temporary shares could not be removed; the next run removes them first.\n", sum.SharesLeft)
 		}
 	}
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) && res != nil && res.Summary != nil:
+		// A run was recorded and stopped cleanly; before that, a cancel
+		// is just an error.
 		fmt.Fprintln(out, "Stopped. Run the same command again to carry on where it left off.")
 		return nil
 	case err != nil:

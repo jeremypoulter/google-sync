@@ -15,3 +15,5 @@ func cmdGUI(context.Context, []string, io.Writer) error {
 func startedFromExplorer() bool { return false }
 
 func hideConsole() {}
+
+func showStartupError(string) {}

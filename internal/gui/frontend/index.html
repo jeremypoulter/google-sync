@@ -40,6 +40,10 @@
       <p>If it says the app is <b>blocked by your organisation</b>, ask Jeremy to trust it.</p>
     </div>
     <p class="account" data-account="old"></p>
+    <div class="note" data-signin-url hidden role="alert">
+      <p>Your browser did not open. Copy this address into it to sign in:</p>
+      <p><code class="url"></code></p>
+    </div>
     <div class="actions">
       <button data-back>Back</button>
       <button class="primary" data-signin="old">Sign in</button>
@@ -53,6 +57,10 @@
     <p>Your browser will open again. This time pick your <b>new</b> account (usually an
       @gmail.com address). You will see the same "hasn't verified" screen.</p>
     <p class="account" data-account="new"></p>
+    <div class="note" data-signin-url hidden role="alert">
+      <p>Your browser did not open. Copy this address into it to sign in:</p>
+      <p><code class="url"></code></p>
+    </div>
     <div class="actions">
       <button data-back>Back</button>
       <button class="primary" data-signin="new">Sign in</button>
@@ -80,6 +88,7 @@
 
   <section data-step="choose" data-title="Choose">
     <h2>What to copy</h2>
+    <p class="note" id="last-runs" hidden></p>
     <fieldset>
       <label><input type="checkbox" id="opt-gmail" checked> Gmail</label>
       <div class="sub">

@@ -59,8 +59,10 @@ type App struct {
 	running context.CancelFunc
 	// finished is closed when the running sync has ended.
 	finished chan struct{}
-	// signInCancel stops a sign-in that is waiting for the browser.
+	// signInCancel stops a sign-in that is waiting for the browser;
+	// signInDone is closed once it has returned.
 	signInCancel context.CancelFunc
+	signInDone   chan struct{}
 	// throttle for progress events
 	lastProgress time.Time
 }
@@ -145,27 +147,46 @@ func (a *App) Info() (*Info, error) {
 }
 
 // SignIn signs in to "old" or "new" in the browser and returns the address.
+// If the browser cannot be opened, a "signinurl" event carries the address
+// to open by hand, and the sign-in keeps waiting for it.
 func (a *App) SignIn(role string) (string, error) {
 	r, err := config.ParseRole(role)
 	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
+	defer cancel()
+	done := make(chan struct{})
 	a.mu.Lock()
 	if a.running != nil {
 		a.mu.Unlock()
-		cancel()
 		return "", errors.New("wait for the sync to finish first")
 	}
-	if a.signInCancel != nil {
-		a.signInCancel()
-	}
-	a.signInCancel = cancel
+	prevCancel, prevDone := a.signInCancel, a.signInDone
+	a.signInCancel, a.signInDone = cancel, done
 	a.mu.Unlock()
-	defer cancel()
-	id, err := a.sess.SignIn(ctx, r, app.SignInOptions{
-		OpenBrowser: a.openBrowser, Timeout: 10 * time.Minute, Out: io.Discard,
-	})
+	defer func() {
+		a.mu.Lock()
+		if a.signInDone == done {
+			a.signInCancel, a.signInDone = nil, nil
+		}
+		a.mu.Unlock()
+		close(done)
+	}()
+	// A sign-in still waiting is replaced: stop it and let it finish first,
+	// so two never save at once.
+	if prevCancel != nil {
+		prevCancel()
+		<-prevDone
+	}
+	open := func(u string) error {
+		if err := a.openBrowser(u); err != nil {
+			a.emit.Emit("signinurl", u)
+			return err
+		}
+		return nil
+	}
+	id, err := a.sess.SignIn(ctx, r, app.SignInOptions{OpenBrowser: open, Timeout: 10 * time.Minute, Out: io.Discard})
 	if errors.Is(err, context.Canceled) {
 		return "", errors.New("sign-in cancelled")
 	}
@@ -181,7 +202,6 @@ func (a *App) CancelSignIn() {
 	defer a.mu.Unlock()
 	if a.signInCancel != nil {
 		a.signInCancel()
-		a.signInCancel = nil
 	}
 }
 
@@ -261,26 +281,37 @@ func (a *App) Start(opt Options) error {
 		a.mu.Unlock()
 		return errors.New("a sync is already running")
 	}
+	if a.signInDone != nil {
+		a.mu.Unlock()
+		return errors.New("finish or cancel the sign-in first")
+	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	finished := make(chan struct{})
 	a.running, a.finished = cancel, finished
 	a.mu.Unlock()
 
 	go func() {
-		defer func() {
-			a.mu.Lock()
-			a.running = nil
-			a.mu.Unlock()
-			cancel()
-			close(finished)
-		}()
+		// finished is closed only after "done" is sent, so Shutdown waits
+		// for the whole run.
+		defer close(finished)
 		var res RunResult
 		if opt.Gmail {
 			res.Results = append(res.Results, a.runGmail(ctx, opt))
 		}
-		if opt.Drive && ctx.Err() == nil {
-			res.Results = append(res.Results, a.runDrive(ctx, opt))
+		if opt.Drive {
+			if ctx.Err() == nil {
+				res.Results = append(res.Results, a.runDrive(ctx, opt))
+			} else {
+				res.Results = append(res.Results, ServiceResult{Service: "Drive", Stopped: true,
+					Notes: []string{"Not started: Stop was pressed."}})
+			}
 		}
+		// Not running any more before the page hears so, so it can start
+		// again straight away.
+		a.mu.Lock()
+		a.running = nil
+		a.mu.Unlock()
+		cancel()
 		a.emit.Emit("done", res)
 	}()
 	return nil

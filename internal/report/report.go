@@ -62,6 +62,13 @@ func safe(s string) string {
 
 // Save writes a run's report into dir/reports and returns the file's path.
 func Save(dir string, run *state.Run, events []state.Event) (string, error) {
+	return SaveAs(dir, run, events, "")
+}
+
+// SaveAs is Save with a suffix added to the file name. The file is written
+// in full beside the target and then moved over it, so a failed write
+// leaves any earlier report as it was.
+func SaveAs(dir string, run *state.Run, events []state.Event, suffix string) (string, error) {
 	rdir := filepath.Join(dir, "reports")
 	if err := os.MkdirAll(rdir, 0o700); err != nil {
 		return "", err
@@ -70,19 +77,31 @@ func Save(dir string, run *state.Run, events []state.Event) (string, error) {
 	if started.IsZero() {
 		started = time.Now()
 	}
-	path := filepath.Join(rdir, fmt.Sprintf("%s-%s-run%d.csv", run.Service, started.Local().Format("2006-01-02-150405"), run.ID))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	path := filepath.Join(rdir, fmt.Sprintf("%s-%s-run%d%s.csv", run.Service, started.Local().Format("2006-01-02-150405"), run.ID, suffix))
+	f, err := os.CreateTemp(rdir, ".report-*.tmp")
 	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	fail := func(err error) (string, error) {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return "", err
 	}
 	// A byte order mark makes Excel read the file as UTF-8.
 	if _, err := f.WriteString("\uFEFF"); err != nil {
-		_ = f.Close()
-		return "", err
+		return fail(err)
 	}
 	if err := WriteCSV(f, run, events); err != nil {
-		_ = f.Close()
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return "", err
 	}
-	return path, f.Close()
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return path, nil
 }

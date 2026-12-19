@@ -57,6 +57,17 @@ function render() {
     $(`[data-signin="${role}"]`).textContent = email ? "Sign in again" : "Sign in";
     for (const b of $$(`[data-needs="${role}"]`)) b.disabled = !email;
   }
+  const last = [];
+  for (const [name, r] of [["Gmail", info.gmail], ["Drive", info.drive]]) {
+    if (!r) continue;
+    const what = { completed: "finished", stopped: "stopped before the end", interrupted: "stopped before the end", failed: "ended with an error" }[r.outcome] || r.outcome;
+    let line = `${name}: last copy ${r.when}, ${what}; ${r.copied} copied`;
+    if (r.failed) line += `, ${r.failed} failed`;
+    if (r.outcome === "stopped" || r.outcome === "interrupted") line += ". Copy again to carry on.";
+    last.push(line);
+  }
+  $("#last-runs").textContent = last.join("\n");
+  $("#last-runs").hidden = last.length === 0;
   const prefix = $("#opt-prefix");
   if (info.labelPrefix !== null && info.labelPrefix !== undefined) {
     prefix.value = info.labelPrefix;
@@ -70,10 +81,19 @@ async function refresh() {
   render();
 }
 
+function onSignInURL(url) {
+  const box = $("section.active [data-signin-url]");
+  if (!box) return;
+  $("code", box).textContent = url;
+  box.hidden = false;
+}
+
 async function signIn(role, btn) {
-  const cancel = $("[data-cancel-signin]", btn.closest("section"));
+  const section = btn.closest("section");
+  const cancel = $("[data-cancel-signin]", section);
   btn.disabled = true;
   cancel.hidden = false;
+  $("[data-signin-url]", section).hidden = true;
   try {
     await api().SignIn(role);
     await refresh();
@@ -82,6 +102,7 @@ async function signIn(role, btn) {
   } finally {
     btn.disabled = false;
     cancel.hidden = true;
+    $("[data-signin-url]", section).hidden = true;
   }
 }
 
@@ -208,6 +229,7 @@ function wire() {
   window.runtime.EventsOn("progress", onProgress);
   window.runtime.EventsOn("log", onLog);
   window.runtime.EventsOn("done", onDone);
+  window.runtime.EventsOn("signinurl", onSignInURL);
 }
 
 async function main() {
