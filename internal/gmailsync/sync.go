@@ -740,6 +740,10 @@ func (l labelStore) SetLabelDest(ctx context.Context, srcLabelID, dstLabelID str
 // clear versions, or returns nil.
 func stopErr(err error) error {
 	switch {
+	case errors.Is(err, ErrStorageFull):
+		return ErrStorageFull
+	case errors.Is(err, ErrDailyQuota):
+		return ErrDailyQuota
 	case retry.IsStorageFull(err):
 		return ErrStorageFull
 	case retry.IsDailyQuota(err):

@@ -634,3 +634,22 @@ func TestIncrementalStorageFullStopsWithAdvice(t *testing.T) {
 		})
 	}
 }
+
+func TestIncrementalStorageFullOnMoveStops(t *testing.T) {
+	e := setup(t)
+	ids, _ := e.synced(t)
+	e.src.Move(ids["b1"], ids["A"])
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPatch {
+			return http.StatusForbidden, "storageQuotaExceeded"
+		}
+		return 0, ""
+	})
+	sum, err := e.sy.Run(context.Background())
+	if !errors.Is(err, ErrStorageFull) || sum.Failed != 0 {
+		t.Fatalf("err %v sum %+v", err, sum)
+	}
+	if it, _ := e.db.Get(context.Background(), state.Drive, ids["b1"]); it == nil || it.Attempts != 0 {
+		t.Fatalf("storage stop used an attempt: %+v", it)
+	}
+}

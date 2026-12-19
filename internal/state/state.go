@@ -261,6 +261,14 @@ func (s *DB) Block(ctx context.Context, service, srcID, why string) error {
 }
 
 // Copied lists items that have a copy in the new account and are still
+// HasItems reports whether anything was recorded for service yet, such as
+// by an interrupted first run.
+func (s *DB) HasItems(ctx context.Context, service string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM items WHERE service = ?)`, service).Scan(&n)
+	return n == 1, err
+}
+
 // tracked (done, or failed on a later update).
 func (s *DB) Copied(ctx context.Context, service string) ([]Item, error) {
 	rows, err := s.db.QueryContext(ctx,

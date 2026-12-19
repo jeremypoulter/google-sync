@@ -617,6 +617,10 @@ func isStop(err error) bool {
 // clear versions, or returns nil.
 func stopErr(err error) error {
 	switch {
+	case errors.Is(err, ErrStorageFull):
+		return ErrStorageFull
+	case errors.Is(err, ErrDailyQuota):
+		return ErrDailyQuota
 	case retry.IsStorageFull(err):
 		return ErrStorageFull
 	case retry.IsDailyQuota(err):

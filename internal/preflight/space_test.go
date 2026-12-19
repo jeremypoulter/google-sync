@@ -19,7 +19,7 @@ func TestMeasureAndFit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sp.OldDrive != 5*gb || sp.OldOther != 3*gb || sp.Free() != 13*gb || sp.NewUnlimited {
+	if sp.OldDrive != 4*gb || sp.OldOther != 4*gb || sp.Free() != 13*gb || sp.NewUnlimited || sp.OldEmail != "old@family.example" || sp.NewEmail != "new@gmail.example" {
 		t.Fatalf("%+v", sp)
 	}
 	if !sp.Fits(true, true) || sp.Need(true, true) != 8*gb {
@@ -27,8 +27,19 @@ func TestMeasureAndFit(t *testing.T) {
 	}
 	dst.SetQuota(fakedrive.Quota{Limit: 15 * gb, Usage: 9 * gb})
 	sp, _ = Measure(context.Background(), srcSvc, dstSvc)
-	if sp.Fits(true, true) || !sp.Fits(true, false) || !sp.Fits(false, true) {
+	if sp.Fits(true, true) || !sp.Fits(true, false) || !sp.Fits(false, true) || sp.SurelyTooBig(true) {
 		t.Fatalf("6 GB free: both should not fit, each alone should: %+v", sp)
+	}
+	// Pooled Workspace storage: usage is the organisation's, so a huge
+	// Gmail estimate must not refuse a sync; Drive is the account's own.
+	src.SetQuota(fakedrive.Quota{Usage: 100 * gb, UsageInDrive: 5 * gb})
+	sp, _ = Measure(context.Background(), srcSvc, dstSvc)
+	if sp.Fits(true, false) || sp.SurelyTooBig(false) || sp.SurelyTooBig(true) {
+		t.Fatalf("pooled: %+v", sp)
+	}
+	src.SetQuota(fakedrive.Quota{Usage: 100 * gb, UsageInDrive: 7 * gb})
+	if sp, _ = Measure(context.Background(), srcSvc, dstSvc); !sp.SurelyTooBig(true) {
+		t.Fatalf("7 GB of Drive in 6 GB free must be refused: %+v", sp)
 	}
 	dst.SetQuota(fakedrive.Quota{Usage: 9 * gb})
 	sp, _ = Measure(context.Background(), srcSvc, dstSvc)

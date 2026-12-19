@@ -90,7 +90,7 @@ func cmdSyncGmail(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
-	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Gmail, *skipSpace); err != nil {
+	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Gmail, *skipSpace, out); err != nil {
 		return err
 	}
 
@@ -261,7 +261,7 @@ func cmdSyncDrive(ctx context.Context, args []string, out io.Writer) error {
 	if err := removeLeftoverShares(ctx, p, db, &drivecopy.Copier{Src: src, Dst: dst, DstEmail: newEmail, Shares: noteRemoved{db}}, out); err != nil {
 		return err
 	}
-	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Drive, *skipSpace); err != nil {
+	if err := firstRunSpaceCheck(ctx, srcOpt, dstOpt, db, state.Drive, *skipSpace, out); err != nil {
 		return err
 	}
 
@@ -337,14 +337,18 @@ func (n noteRemoved) ShareRemoved(ctx context.Context, fileID string) error {
 }
 
 // firstRunSpaceCheck refuses a service's first sync if the old account's
-// data clearly will not fit in the new account. Later runs copy only
-// changes, and running out of space stops them cleanly anyway.
-func firstRunSpaceCheck(ctx context.Context, srcOpt, dstOpt option.ClientOption, db *state.DB, service string, skip bool) error {
+// data clearly will not fit in the new account. A run that already started
+// (even if interrupted) is not checked again: it only copies what is left,
+// and running out of space stops it cleanly anyway.
+func firstRunSpaceCheck(ctx context.Context, srcOpt, dstOpt option.ClientOption, db *state.DB, service string, skip bool, out io.Writer) error {
 	if skip {
 		return nil
 	}
 	if _, err := db.Cursor(ctx, service); err == nil {
 		return nil
+	}
+	if started, err := db.HasItems(ctx, service); err != nil || started {
+		return err
 	}
 	src, err := drive.NewService(ctx, srcOpt)
 	if err != nil {
@@ -354,17 +358,29 @@ func firstRunSpaceCheck(ctx context.Context, srcOpt, dstOpt option.ClientOption,
 	if err != nil {
 		return err
 	}
+	return spaceCheck(ctx, src, dst, service, out)
+}
+
+// spaceCheck measures both accounts and refuses or warns for service.
+func spaceCheck(ctx context.Context, src, dst *drive.Service, service string, out io.Writer) error {
 	sp, err := preflight.Measure(ctx, src, dst)
 	if err != nil {
 		return err
 	}
 	gm, dr := service == state.Gmail, service == state.Drive
-	if sp.Fits(gm, dr) {
+	switch {
+	case sp.Fits(gm, dr):
 		return nil
+	case sp.SurelyTooBig(dr):
+		return fmt.Errorf("the old account's %s uses about %s, but the new account has only %s free. "+
+			"Free up space or add Google One storage first, or add --skip-space-check to copy as much as fits",
+			service, preflight.Bytes(sp.Need(gm, dr)), preflight.Bytes(sp.Free()))
 	}
-	return fmt.Errorf("the old account's %s uses about %s, but the new account has only %s free. "+
-		"Free up space or add Google One storage first, or add --skip-space-check to copy as much as fits",
-		service, preflight.Bytes(sp.Need(gm, dr)), preflight.Bytes(sp.Free()))
+	// Gmail's size is only an estimate (in a Workspace organisation it can
+	// include other people's use), so warn rather than refuse.
+	fmt.Fprintf(out, "WARNING: Google reports up to %s of Gmail and Photos in the old account, and the new one has %s free. "+
+		"If it fills up, the sync stops and says so.\n", preflight.Bytes(sp.OldOther), preflight.Bytes(sp.Free()))
+	return nil
 }
 
 // saveReport writes the run's CSV report into the profile and says where.
@@ -376,7 +392,8 @@ func saveReport(p *profile.Profile, db *state.DB, runID int64, out io.Writer) {
 		return
 	}
 	events, err := db.Events(ctx, runID)
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		fmt.Fprintf(out, "Could not read the run report: %v\n", err)
 		return
 	}
 	path, err := report.Save(p.Dir, run, events)
@@ -385,6 +402,14 @@ func saveReport(p *profile.Profile, db *state.DB, runID int64, out io.Writer) {
 		return
 	}
 	fmt.Fprintf(out, "Report: %s\n", path)
+}
+
+// orName prefers the address Google answered for over the saved one.
+func orName(live, saved string) string {
+	if live != "" {
+		return live
+	}
+	return saved
 }
 
 func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
@@ -413,10 +438,10 @@ func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Old account (%s):\n", accountEmail(p, config.RoleOld))
+	fmt.Fprintf(out, "Old account (%s):\n", orName(sp.OldEmail, accountEmail(p, config.RoleOld)))
 	fmt.Fprintf(out, "  Drive:           %s\n", preflight.Bytes(sp.OldDrive))
-	fmt.Fprintf(out, "  Gmail (+Photos): %s\n", preflight.Bytes(sp.OldOther))
-	fmt.Fprintf(out, "New account (%s):\n", accountEmail(p, config.RoleNew))
+	fmt.Fprintf(out, "  Gmail (+Photos): up to %s (in a Workspace organisation this can include other people's use)\n", preflight.Bytes(sp.OldOther))
+	fmt.Fprintf(out, "New account (%s):\n", orName(sp.NewEmail, accountEmail(p, config.RoleNew)))
 	if sp.NewUnlimited {
 		fmt.Fprintf(out, "  %s used, no storage limit reported\n", preflight.Bytes(sp.NewUsage))
 	} else {
@@ -430,6 +455,6 @@ func cmdCheck(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		fmt.Fprintln(out, "This will NOT fit. Free up space in the old account or add Google One storage to the new one.")
 	}
-	fmt.Fprintln(out, "Google Docs, Sheets and Slides do not use storage. Photos are counted here but not copied until M3.")
+	fmt.Fprintln(out, "Copies of Google Docs, Sheets and Slides use storage in the new account, even old ones that did not count in the old account. Photos are counted here but not copied until M3.")
 	return nil
 }

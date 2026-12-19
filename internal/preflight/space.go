@@ -2,8 +2,9 @@
 // account's data will fit in the new account's storage.
 //
 // Personal Google accounts have 15 GB free, shared by Gmail, Drive and
-// Photos. Google Docs, Sheets and Slides do not count. Running out part way
-// is recoverable (the sync stops cleanly), but finding out first is kinder.
+// Photos. Google Docs, Sheets and Slides count too once created or edited
+// after 1 June 2021, which every copy is. Running out part way is
+// recoverable (the sync stops cleanly), but finding out first is kinder.
 package preflight
 
 import (
@@ -18,8 +19,12 @@ type Space struct {
 	// OldDrive is the old account's Drive usage, excluding its trash.
 	OldDrive int64
 	// OldOther is the rest of the old account's usage: Gmail, and Photos if
-	// any (Google does not report them separately through this API).
+	// any (Google does not report them separately through this API). For a
+	// Workspace account with pooled storage Google reports the whole
+	// organisation's usage, so this is only an upper bound; see Fits.
 	OldOther int64
+	// OldEmail and NewEmail are the accounts Google answered for.
+	OldEmail, NewEmail string
 	// NewLimit and NewUsage are the new account's storage limit and use.
 	NewLimit, NewUsage int64
 	// NewUnlimited is true when the new account reports no limit.
@@ -28,18 +33,26 @@ type Space struct {
 
 // Measure reads both accounts' storage.
 func Measure(ctx context.Context, src, dst *drive.Service) (*Space, error) {
-	o, err := src.About.Get().Fields("storageQuota").Context(ctx).Do()
+	o, err := src.About.Get().Fields("storageQuota,user(emailAddress)").Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("reading the old account's storage: %w", err)
 	}
-	n, err := dst.About.Get().Fields("storageQuota").Context(ctx).Do()
+	n, err := dst.About.Get().Fields("storageQuota,user(emailAddress)").Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("reading the new account's storage: %w", err)
 	}
 	sp := &Space{}
+	if o.User != nil {
+		sp.OldEmail = o.User.EmailAddress
+	}
+	if n.User != nil {
+		sp.NewEmail = n.User.EmailAddress
+	}
 	if q := o.StorageQuota; q != nil {
-		sp.OldDrive = q.UsageInDrive
-		sp.OldOther = max(0, q.Usage-q.UsageInDrive-q.UsageInDriveTrash)
+		// usageInDrive includes the trash, which is not copied; usage
+		// includes all of Drive, trash too.
+		sp.OldDrive = max(0, q.UsageInDrive-q.UsageInDriveTrash)
+		sp.OldOther = max(0, q.Usage-q.UsageInDrive)
 	}
 	if q := n.StorageQuota; q != nil {
 		sp.NewLimit, sp.NewUsage = q.Limit, q.Usage
@@ -64,9 +77,19 @@ func (s *Space) Need(gmail, drive bool) int64 {
 	return n
 }
 
-// Fits reports whether the chosen services fit in the free space.
+// Fits reports whether the chosen services fit in the free space. Gmail's
+// share is only an upper bound (see OldOther), so callers should refuse to
+// start only on SurelyTooBig.
 func (s *Space) Fits(gmail, drive bool) bool {
 	return s.NewUnlimited || s.Need(gmail, drive) <= s.Free()
+}
+
+// SurelyTooBig reports whether the chosen services clearly do not fit:
+// Drive alone, whose usage is the account's own, is more than the free
+// space. Gmail is not counted, because its estimate can include other
+// people's usage in a Workspace organisation.
+func (s *Space) SurelyTooBig(drive bool) bool {
+	return drive && !s.Fits(false, true)
 }
 
 // Bytes formats a size for people, e.g. "12.3 GB".
