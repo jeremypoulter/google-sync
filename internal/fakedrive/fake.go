@@ -329,11 +329,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fault != nil {
-		if code, reason := s.fault(r); code != 0 {
+		code, reason := s.fault(r)
+		if code != 0 && reason == ApplyThenFail {
+			// Apply the request, then answer as if the answer was lost.
+			s.serve(httptest.NewRecorder(), r)
+			apiError(w, code, "backendError")
+			return
+		}
+		if code != 0 {
 			apiError(w, code, reason)
 			return
 		}
 	}
+	s.serve(w, r)
+}
+
+// ApplyThenFail as a fault's reason applies the request and then answers
+// with the fault's status, like an update whose answer was lost.
+const ApplyThenFail = "applyThenFail"
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/files":

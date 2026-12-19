@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jeremypoulter/google-sync/internal/drivecopy"
 	"github.com/jeremypoulter/google-sync/internal/fakedrive"
@@ -570,5 +571,36 @@ func TestIncrementalEditJustBeforeCleanRecordStillCounts(t *testing.T) {
 				t.Fatalf("edit made in the new account was overwritten: %+v", got)
 			}
 		})
+	}
+}
+
+func TestIncrementalEditBeforeCleanRecordWithLostAnswerStillCounts(t *testing.T) {
+	e := setup(t)
+	e.sy.Opt.MaxAttempts = 5
+	ids, _ := e.synced(t)
+	cp := e.copyOf(t, ids["b1"])
+	e.src.Move(ids["b1"], ids["A"])
+	n := 0
+	e.dst.SetFault(func(r *http.Request) (int, string) {
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/"+cp.ID) {
+			if n++; n == 2 {
+				// The person edits the copy just before our clean-record
+				// update, which Drive applies but whose answer is lost.
+				e.dst.EditLocked(cp.ID, "edited in new")
+				return http.StatusBadRequest, fakedrive.ApplyThenFail
+			}
+		}
+		return 0, ""
+	})
+	e.run(t)
+	e.dst.SetFault(nil)
+	if got := e.dst.Get(cp.ID); got.Modified.Format(time.RFC3339Nano) != got.AppProps[drivecopy.PropSrcModified] {
+		t.Fatalf("fixture: the lost update should have made the copy look untouched: %+v", got)
+	}
+	e.src.Edit(ids["b1"], "edited in old")
+	e.run(t)
+	e.run(t)
+	if got := e.dst.Get(cp.ID); got.Content != "edited in new" || got.Trashed {
+		t.Fatalf("edit made in the new account was overwritten: %+v", got)
 	}
 }
