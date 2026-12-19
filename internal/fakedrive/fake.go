@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +45,7 @@ type File struct {
 	CopyDisabled bool
 	Revisions    int       // content revisions; Edit adds one
 	RevTime      time.Time // newest revision's time; Edit moves it
+	Version      int64     // goes up with every change, as in Drive
 }
 
 // Server is a fake Drive for one account.
@@ -62,6 +65,9 @@ type Server struct {
 	PageSize int
 	// Copies counts successful files.copy calls.
 	Copies int
+
+	client *http.Client
+	conns  atomic.Int64 // open server-side connections
 }
 
 // New starts a fake server for an account and returns it with a service.
@@ -76,13 +82,40 @@ func New(t testing.TB, email, idPrefix string) (*Server, *drive.Service) {
 	root := &File{ID: idPrefix + "root", Name: "My Drive", MimeType: FolderMime}
 	s.files["root"] = root
 	s.files[root.ID] = root
-	srv := httptest.NewServer(s)
+	srv := httptest.NewUnstartedServer(s)
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			s.conns.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			s.conns.Add(-1)
+		}
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
+	s.client = srv.Client()
 	svc, err := drive.NewService(context.Background(), option.WithHTTPClient(srv.Client()), option.WithEndpoint(srv.URL+"/"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s, svc
+}
+
+// Settle waits until every request a client has sent, including ones it
+// gave up on, has been handled or dropped. A cancelled run can leave a
+// request still on its way to the server; without this it could land after
+// the next run has already looked for it.
+func (s *Server) Settle(t testing.TB) {
+	t.Helper()
+	s.client.CloseIdleConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.conns.Load() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("fake Drive still has %d open connections", s.conns.Load())
+		}
+		time.Sleep(time.Millisecond)
+		s.client.CloseIdleConnections()
+	}
 }
 
 // prefix is put in front of every ID so source and destination IDs differ.
@@ -96,7 +129,12 @@ func (s *Server) tick() time.Time {
 	return s.clock
 }
 
-func (s *Server) changed(id string) { s.changes = append(s.changes, id) }
+func (s *Server) changed(id string) {
+	s.changes = append(s.changes, id)
+	if f, ok := s.files[id]; ok {
+		f.Version++
+	}
+}
 
 // SetFault installs a function asked before each request (with the server
 // locked); a non-zero status makes it answer with that status and reason.
@@ -149,6 +187,12 @@ func (s *Server) add(f *File) string {
 func (s *Server) Edit(id, content string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.EditLocked(id, content)
+}
+
+// EditLocked is Edit for use inside a fault hook, which runs with the
+// server already locked.
+func (s *Server) EditLocked(id, content string) {
 	f := s.files[id]
 	f.Content, f.Modified = content, s.tick()
 	f.Revisions++
@@ -183,6 +227,11 @@ func (s *Server) Move(id, parent string) {
 func (s *Server) Trash(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.TrashLocked(id)
+}
+
+// TrashLocked is Trash for use inside a fault hook.
+func (s *Server) TrashLocked(id string) {
 	s.files[id].Trashed = true
 	s.changed(id)
 }
@@ -265,7 +314,7 @@ func (s *Server) wire(f *File) *drive.File {
 	}
 	return &drive.File{
 		Id: f.ID, Name: f.Name, MimeType: f.MimeType, Parents: f.Parents,
-		ModifiedTime: f.Modified.Format(time.RFC3339Nano), Md5Checksum: f.MD5, Size: f.Size,
+		ModifiedTime: f.Modified.Format(time.RFC3339Nano), Md5Checksum: f.MD5, Size: f.Size, Version: f.Version,
 		Trashed: f.Trashed, AppProperties: f.AppProps, OwnedByMe: !f.NotOwned,
 		Owners:       []*drive.User{{EmailAddress: owner, Me: !f.NotOwned}},
 		WebViewLink:  "https://drive.example/" + f.ID,
@@ -280,11 +329,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fault != nil {
-		if code, reason := s.fault(r); code != 0 {
+		code, reason := s.fault(r)
+		if code != 0 && reason == ApplyThenFail {
+			// Apply the request, then answer as if the answer was lost.
+			s.serve(httptest.NewRecorder(), r)
+			apiError(w, code, "backendError")
+			return
+		}
+		if code != 0 {
 			apiError(w, code, reason)
 			return
 		}
 	}
+	s.serve(w, r)
+}
+
+// ApplyThenFail as a fault's reason applies the request and then answers
+// with the fault's status, like an update whose answer was lost.
+const ApplyThenFail = "applyThenFail"
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/files":

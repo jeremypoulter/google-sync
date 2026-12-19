@@ -34,6 +34,14 @@ func setup(t *testing.T) *env {
 		sy: &Syncer{Src: srcSvc, Dst: dstSvc, DB: db, Opt: Options{Workers: 3, LabelPrefix: "Old/"}}}
 }
 
+// settle waits for requests a cancelled run left in flight, so they cannot
+// land in the middle of the next run.
+func (e *env) settle(t *testing.T) {
+	t.Helper()
+	e.src.Settle(t)
+	e.dst.Settle(t)
+}
+
 func (e *env) seed(n int) {
 	receipts := e.src.AddLabel("Receipts")
 	for i := range n {
@@ -234,6 +242,7 @@ func TestCancelThenResume(t *testing.T) {
 		t.Errorf("outcome %q", run.Outcome)
 	}
 	e.sy.Progress = nil
+	e.settle(t)
 	if _, err := e.sy.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -455,6 +464,7 @@ func TestInterruptedIncrementalRunRepeatsSafely(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	e.sy.Progress = nil
+	e.settle(t)
 	if _, err := e.sy.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -660,6 +670,7 @@ func TestChangesWhileFirstSyncIsPausedAreNotLost(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	e.sy.Progress = nil
+	e.settle(t)
 	bg := context.Background()
 	copied, err := e.db.Copied(bg, state.Gmail)
 	if err != nil || len(copied) == 0 {

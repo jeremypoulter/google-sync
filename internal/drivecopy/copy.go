@@ -29,6 +29,10 @@ import (
 const (
 	PropSrcID       = "srcId"
 	PropSrcModified = "srcModified"
+	// PropSrcMD5 is the source's md5 when the copy was made or last
+	// matched, so a later rename of an unchanged source can be told from an
+	// edit even if the copy was edited since.
+	PropSrcMD5 = "srcMd5"
 )
 
 // Result reports what happened to one file.
@@ -46,6 +50,9 @@ type Result struct {
 	Warning string
 	// Conflict is true when Warning is about both sides being edited.
 	Conflict bool
+	// Gone is true when CopyOver found the known copy deleted in the new
+	// account; nothing was copied.
+	Gone bool
 	// SrcModified is the source modifiedTime recorded on the copy: the
 	// value after the temporary share was removed, which itself moves it.
 	SrcModified string
@@ -73,7 +80,15 @@ func (c *Copier) Copy(ctx context.Context, srcID string) (*Result, error) {
 
 // CopyTo copies one file by its source ID into the given destination folder
 // ("" means My Drive). An existing copy is left where it is.
-func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Result, err error) {
+func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (*Result, error) {
+	return c.CopyOver(ctx, srcID, dstFolder, "")
+}
+
+// CopyOver is CopyTo for a file whose copy is known to be knownDstID. If
+// that copy has gone from the new account by the time it is looked for,
+// nothing is copied and the result has Gone set: the person deleted it, and
+// a deleted copy is left deleted.
+func (c *Copier) CopyOver(ctx context.Context, srcID, dstFolder, knownDstID string) (res *Result, err error) {
 	f, err := c.Src.Files.Get(srcID).Fields(srcFields).SupportsAllDrives(true).Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("reading source file %s: %w", srcID, err)
@@ -86,6 +101,20 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 	existing, err := c.FindCopy(ctx, f.Id)
 	if err != nil {
 		return nil, err
+	}
+	if knownDstID != "" && (existing == nil || existing.Id != knownDstID) {
+		// Go by the known copy, not whichever tagged copy the search found:
+		// an older copy whose trashing failed may still be live after the
+		// person deleted the one they kept.
+		known, kerr := c.Dst.Files.Get(knownDstID).Fields("id,name,webViewLink,modifiedTime,appProperties,trashed").Context(ctx).Do()
+		switch {
+		case isStatus(kerr, http.StatusNotFound) || (kerr == nil && known.Trashed):
+			res.DestID, res.Skipped, res.Gone = knownDstID, true, true
+			return res, nil
+		case kerr != nil:
+			return nil, fmt.Errorf("checking the known copy %s: %w", knownDstID, kerr)
+		}
+		existing = known
 	}
 	var replace *drive.File // old copy to trash once the new one exists
 	if existing != nil {
@@ -133,7 +162,10 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 	// merged into it) afterwards means someone edited the file mid-copy.
 	// If it can't be read, revBefore stays empty and the pre-copy time is
 	// kept, so the next run copies the file again rather than miss an edit.
-	var revBefore string
+	// srcMd5 is written only once the copy's own md5 is known, so it always
+	// names the bytes the copy really holds. A copy without one is safe:
+	// it is then compared by its own md5 alone.
+	var revBefore, copiedMD5 string
 	if f.Md5Checksum == "" {
 		revBefore, _ = c.latestRevision(ctx, f.Id)
 	}
@@ -156,7 +188,7 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 			// so record the value as it is now. Otherwise every later run
 			// would think the source had been edited.
 			if res != nil && res.DestID != "" && !res.Skipped {
-				mod, rerr := c.rerecordModified(ctx, f, revBefore, res.DestID)
+				mod, rerr := c.rerecordModified(ctx, f, revBefore, res.DestID, copiedMD5)
 				if rerr != nil && res.Warning == "" {
 					res.Warning = fmt.Sprintf("copied, but could not record the source's final modified time, so the next run may copy it again: %v", rerr)
 				}
@@ -176,12 +208,28 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 		return nil, err
 	}
 	res.DestID, res.DestLink = copied.Id, copied.WebViewLink
+	if f.Md5Checksum != "" {
+		copiedMD5 = copied.Md5Checksum
+	}
+	if !created && copiedMD5 != "" {
+		// No share to undo, so no update follows to carry srcMd5. Without it
+		// the copy still works, compared by its own md5 alone.
+		_ = c.setSrcMD5(ctx, copied.Id, copiedMD5)
+	}
 	if replace != nil {
 		if _, terr := c.Dst.Files.Update(replace.Id, &drive.File{Trashed: true}).Context(ctx).Do(); terr != nil {
 			res.Warning = fmt.Sprintf("copied the new version, but could not move the old copy %s to the trash: %v", replace.Id, terr)
 		}
 	}
 	return res, nil
+}
+
+// setSrcMD5 records md5, the bytes the copy really holds, as its srcMd5.
+func (c *Copier) setSrcMD5(ctx context.Context, destID, md5 string) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_, err := c.Dst.Files.Update(destID, &drive.File{AppProperties: map[string]string{PropSrcMD5: md5}}).Context(cctx).Do()
+	return err
 }
 
 // rerecordModified stores the source's current modifiedTime on the copy, both
@@ -193,14 +241,22 @@ func (c *Copier) CopyTo(ctx context.Context, srcID, dstFolder string) (res *Resu
 // different md5 for files that have one, or a changed newest revision for
 // Google Docs (revBefore, empty if it could not be read, which also keeps the
 // pre-copy time).
-func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBefore, destID string) (string, error) {
+func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBefore, destID, copiedMD5 string) (string, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	f, err := c.Src.Files.Get(before.Id).Fields("modifiedTime,md5Checksum").SupportsAllDrives(true).Context(cctx).Do()
 	if err != nil {
+		if copiedMD5 != "" {
+			_ = c.setSrcMD5(ctx, destID, copiedMD5)
+		}
 		return "", err
 	}
-	if before.Md5Checksum != "" && f.Md5Checksum != before.Md5Checksum {
+	if before.Md5Checksum != "" && (f.Md5Checksum != before.Md5Checksum || copiedMD5 != before.Md5Checksum) {
+		// Changed during the copy: keep the old time so the next run looks
+		// again, and record the bytes the copy holds.
+		if copiedMD5 != "" {
+			_ = c.setSrcMD5(ctx, destID, copiedMD5)
+		}
 		return before.ModifiedTime, nil
 	}
 	if before.Md5Checksum == "" {
@@ -209,9 +265,13 @@ func (c *Copier) rerecordModified(ctx context.Context, before *drive.File, revBe
 			return before.ModifiedTime, nil
 		}
 	}
+	props := map[string]string{PropSrcModified: f.ModifiedTime}
+	if copiedMD5 != "" {
+		props[PropSrcMD5] = copiedMD5
+	}
 	_, err = c.Dst.Files.Update(destID, &drive.File{
 		ModifiedTime:  f.ModifiedTime,
-		AppProperties: map[string]string{PropSrcModified: f.ModifiedTime},
+		AppProperties: props,
 	}).Context(cctx).Do()
 	return f.ModifiedTime, err
 }
@@ -399,7 +459,7 @@ func (c *Copier) copyWithRetry(ctx context.Context, srcID string, meta *drive.Fi
 	delay := time.Second
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
-		f, err := c.Dst.Files.Copy(srcID, meta).Fields("id,name,webViewLink").Context(ctx).Do()
+		f, err := c.Dst.Files.Copy(srcID, meta).Fields("id,name,webViewLink,md5Checksum").Context(ctx).Do()
 		if err == nil {
 			return f, nil
 		}
@@ -422,7 +482,7 @@ func (c *Copier) downloadUpload(ctx context.Context, f *drive.File, meta *drive.
 	meta.MimeType = f.MimeType
 	out, err := c.Dst.Files.Create(meta).
 		Media(resp.Body, googleapi.ContentType(f.MimeType)).
-		Fields("id,name,webViewLink").Context(ctx).Do()
+		Fields("id,name,webViewLink,md5Checksum").Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("uploading %q: %w", f.Name, err)
 	}

@@ -66,9 +66,22 @@ Sign in first (`gmigrate signin old` and `gmigrate signin new`), then:
   Drive API; they are counted as "not copyable" at the end of the run.
 - Copies are new files with new links. Comments, suggestions and version
   history do not come across.
-- Running it again copies only files and folders not copied yet. Picking up
-  edits, renames and moves in the old account comes with incremental Drive
-  sync.
+- The first run checks everything. Later runs read Drive's change log since
+  the last run:
+  - new files and folders are copied;
+  - a file edited in the old account is copied again and the previous copy
+    moved to the new account's trash, **if** the copy has not been edited in
+    the new account. If both were edited, the copy is left alone and the run
+    warns about it (decided 2026-12-14);
+  - renames and moves are mirrored. Drive cannot tell a rename of a Google
+    Doc, Sheet or Slides file from an edit, so renaming one in the old
+    account makes a fresh copy (with a new link), like an edit does. Other
+    files are just renamed or moved;
+  - files deleted or trashed in the old account are **kept** in the new one
+    and listed in the report;
+  - if you delete a copy in the new account, it stays deleted, even if the
+    file changes in the old account later. Folders you delete are made
+    again if something new needs to go in them.
 
 ## Where the state lives
 
