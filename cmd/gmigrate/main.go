@@ -115,12 +115,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "check":
 		err = cmdCheck(ctx, args[1:], stdout)
-	case "seed-test":
-		err = cmdSeedTest(ctx, args[1:], stdout)
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)
 	case "status":
 		err = cmdStatus(args[1:], stdout)
+	case "seed-test":
+		err = cmdSeedTest(ctx, args[1:], stdout)
 	case "version":
 		fmt.Fprintln(stdout, "gmigrate", config.Version)
 	default:
