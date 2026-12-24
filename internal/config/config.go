@@ -87,6 +87,15 @@ var NewScopes = append([]string{
 	"https://www.googleapis.com/auth/tasks",
 }, identityScopes...)
 
+// SeedScopes let "gmigrate seed-test" add emails and labels to a test
+// account. They are asked for only by that command, in a sign-in of its own
+// that is never saved, so the normal old-account sign-in stays read only for
+// Gmail.
+var SeedScopes = append([]string{
+	"https://www.googleapis.com/auth/gmail.insert",
+	"https://www.googleapis.com/auth/gmail.labels",
+}, identityScopes...)
+
 // Scopes returns the scopes for a role.
 func Scopes(r Role) []string {
 	if r == RoleOld {
