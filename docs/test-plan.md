@@ -56,10 +56,11 @@ setup and would not test the settings the family's accounts actually use.
 
 ### Seed data
 
-Seed TEST-OLD by hand before the first run and give each item an ID (put the
-ID in the subject, file name or event title) so it can be found and compared
-later. Seeding is tedious by hand; a seeding script is listed under automation
-gaps.
+Seed TEST-OLD before the first run and give each item an ID (put the ID in
+the subject, file name or event title) so it can be found and compared later.
+`gmigrate seed-test` adds most of the G and D items;
+[seed-data.md](seed-data.md) lists exactly what it adds, what a sync should
+make of it, and which items are still added by hand.
 
 **Gmail** (G-series)
 
@@ -334,7 +335,7 @@ Things that could move from manual to automated, roughly in priority order.
 | A4 | Gmail: message with no Message-ID (always re-imported), label reuse when the destination label already exists, nested labels, base64 with and without padding, R1 behaviour | Extend `gmailcopy` tests; fuzz `MessageIDHeader` |
 | A5 | Built exe not smoke tested: CI builds it but never runs it, and never checks the client embedding in `scripts/build.ps1` / `build.sh` | CI step: run `gmigrate --help` and `status` on each built binary; build once with a dummy client JSON and check the embedded value |
 | A6 | DPAPI round trip and "other user cannot decrypt" | Windows-only test in `tokenstore` (round trip is cheap; the other-user case stays manual) |
-| A7 | Seeding test accounts by hand | A `scripts/seed` tool (dev only) that fills TEST-OLD with the G/D/C/P items and bulk mail for rate-limit tests, and a matching `verify` that compares old and new |
+| A7 | Seeding test accounts by hand | Partly done: `gmigrate seed-test` adds most G and D items ([seed-data.md](seed-data.md)). Still to do: C/P items, bulk mail for rate-limit tests, and a matching `verify` that compares old and new |
 | A8 | Comparing old and new by hand | A `gmigrate verify` command (useful to family members too): counts per label/folder/calendar, missing items, Drive checksums |
 | A9 | Live API tests | Optional manual-dispatch CI job that runs the spikes against TEST-OLD/TEST-NEW using their refresh tokens stored as GitHub secrets. Throwaway accounts only, never family ones |
 | A10 | M1 sync engine | Design the fake servers as stateful in-memory Gmail/Drive (history IDs, change tokens, injected 429s and 5xx, crash points between "copied" and "recorded") so G and H above are mostly automated; manual runs then confirm the real APIs match the fakes |

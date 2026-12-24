@@ -23,8 +23,11 @@ with real ones.
 - [ ] Create **TEST-NEW**: a fresh personal Google account (and optionally
       **TEST-NEW-2**).
 - [ ] Pick an **OUTSIDER** account to send mail and share files from.
-- [ ] Seed TEST-OLD Gmail with G01 to G17 (put the ID in each subject).
-- [ ] Seed TEST-OLD Drive with D01 to D14 (put the ID in each file name).
+- [ ] After Stage 1's sign-ins, seed TEST-OLD:
+      `gmigrate seed-test --profile test --account <TEST-OLD address>`
+      (see [seed-data.md](seed-data.md)). It ends with "0 failed".
+- [ ] Add by hand the G and D items that [seed-data.md](seed-data.md) lists
+      as still to add (put the ID in each subject or file name).
 - [ ] *(For M2)* Seed Calendar C01 to C08, Contacts P01 to P06, Tasks.
 - [ ] Note the starting counts in TEST-OLD: messages per label (Gmail web,
       label list), files in My Drive, events, contacts. Write them in the

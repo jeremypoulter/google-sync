@@ -43,6 +43,9 @@ M0 spike checks:
   spike drive        Copy one Google Doc from the old account to the new one
   token-check        Refresh both tokens and record their age (pass at 8+ days)
 
+Testing:
+  seed-test          Fill a TEST old account with known emails and files
+
 Common flags (any command):
   --profile NAME     Profile to use (default "default"); one per person
   --data-dir DIR     Where profiles are stored (default %LOCALAPPDATA%\GMigrate
@@ -112,6 +115,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	case "check":
 		err = cmdCheck(ctx, args[1:], stdout)
+	case "seed-test":
+		err = cmdSeedTest(ctx, args[1:], stdout)
 	case "token-check":
 		err = cmdTokenCheck(ctx, args[1:], stdout)
 	case "status":

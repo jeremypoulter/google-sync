@@ -31,6 +31,7 @@ import (
 // Message is one stored message.
 type Message struct {
 	ID     string
+	Thread string // the first message's ID, unless inserted into a thread
 	Raw    []byte
 	Labels []string
 }
@@ -88,7 +89,8 @@ func New(t testing.TB) (*Server, *gmail.Service) {
 		labels:  map[string]*gmail.Label{},
 		history: 1000,
 	}
-	for _, id := range []string{"INBOX", "SENT", "STARRED", "IMPORTANT", "UNREAD", "TRASH", "SPAM", "DRAFT", "CHAT"} {
+	for _, id := range []string{"INBOX", "SENT", "STARRED", "IMPORTANT", "UNREAD", "TRASH", "SPAM", "DRAFT", "CHAT",
+		"CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"} {
 		s.labels[id] = &gmail.Label{Id: id, Name: id, Type: "system"}
 	}
 	srv := httptest.NewUnstartedServer(s)
@@ -140,7 +142,7 @@ func (s *Server) Add(raw []byte, labels ...string) string {
 func (s *Server) add(raw []byte, labels []string) string {
 	s.nextID++
 	id := fmt.Sprintf("m%04d", s.nextID)
-	s.msgs[id] = &Message{ID: id, Raw: raw, Labels: slices.Clone(labels)}
+	s.msgs[id] = &Message{ID: id, Thread: id, Raw: raw, Labels: slices.Clone(labels)}
 	s.order = append(s.order, id)
 	ref := &gmail.Message{Id: id, LabelIds: slices.Clone(labels)}
 	if s.SparseHistory {
@@ -347,7 +349,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"id": m.ID, "labelIds": m.Labels, "raw": base64.URLEncoding.EncodeToString(m.Raw)})
 	case r.Method == http.MethodPost && path == "/upload"+prefix+"messages/import":
-		s.importMsg(w, r)
+		if id := s.upload(w, r); id != "" {
+			s.Imported = append(s.Imported, id)
+		}
+	case r.Method == http.MethodPost && path == "/upload"+prefix+"messages":
+		s.upload(w, r) // messages.insert
 	default:
 		apiError(w, http.StatusNotFound, "no fake for "+r.Method+" "+path)
 	}
@@ -392,7 +398,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{}
 	var page []map[string]string
 	for _, id := range ids[start:end] {
-		page = append(page, map[string]string{"id": id})
+		page = append(page, map[string]string{"id": id, "threadId": s.msgs[id].Thread})
 	}
 	if len(page) > 0 {
 		out["messages"] = page
@@ -436,24 +442,26 @@ func (s *Server) historyList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-func (s *Server) importMsg(w http.ResponseWriter, r *http.Request) {
+// upload stores an uploaded message and returns its ID, or answers with an
+// error and returns "".
+func (s *Server) upload(w http.ResponseWriter, r *http.Request) string {
 	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "badContentType")
-		return
+		return ""
 	}
 	mr := multipart.NewReader(r.Body, params["boundary"])
 	meta, err := mr.NextPart()
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "noMetadata")
-		return
+		return ""
 	}
 	var m gmail.Message
 	_ = json.NewDecoder(meta).Decode(&m)
 	body, err := mr.NextPart()
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "noBody")
-		return
+		return ""
 	}
 	raw, err := io.ReadAll(body)
 	if err == nil {
@@ -466,17 +474,24 @@ func (s *Server) importMsg(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// The upload was cut off (the client gave up); store nothing.
 		apiError(w, http.StatusBadRequest, "incompleteUpload")
-		return
+		return ""
 	}
 	for _, l := range m.LabelIds {
 		if _, ok := s.labels[l]; !ok {
 			apiError(w, http.StatusBadRequest, "invalidLabel "+l)
-			return
+			return ""
 		}
 	}
+	if m.ThreadId != "" && s.msgs[m.ThreadId] == nil {
+		apiError(w, http.StatusNotFound, "notFound")
+		return ""
+	}
 	id := s.add(raw, m.LabelIds)
-	s.Imported = append(s.Imported, id)
-	writeJSON(w, map[string]string{"id": id})
+	if m.ThreadId != "" {
+		s.msgs[id].Thread = m.ThreadId
+	}
+	writeJSON(w, map[string]string{"id": id, "threadId": s.msgs[id].Thread})
+	return id
 }
 
 func messageID(raw []byte) string {
