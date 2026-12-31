@@ -84,6 +84,9 @@ func mailbox(t *testing.T, s *fakegmail.Server) map[string][]string {
 	got := map[string][]string{}
 	for _, m := range s.Messages() {
 		subj := subject(t, m.Raw)
+		if _, ok := got[subj]; !ok {
+			got[subj] = nil // so an email without labels is compared too
+		}
 		for _, l := range m.Labels {
 			got[subj] = append(got[subj], s.LabelName(l))
 		}

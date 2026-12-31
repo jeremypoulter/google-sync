@@ -66,17 +66,31 @@ func cmdSeedTest(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Check the live account, not only the address in the profile.
+	// Check the live accounts, not only the addresses in the profile: the
+	// old one is written to, and a file is shared with the new one.
 	dr, err := drive.NewService(ctx, option.WithHTTPClient(saved))
 	if err != nil {
 		return err
 	}
-	about, err := dr.About.Get().Fields("user(emailAddress)").Context(ctx).Do()
-	if err != nil {
-		return fmt.Errorf("checking the old account's sign-in: %w", err)
+	if err := seedReaches(ctx, dr, config.RoleOld, oldAcct.Email); err != nil {
+		return err
 	}
-	if about.User == nil || !strings.EqualFold(about.User.EmailAddress, *account) {
-		return fmt.Errorf("the saved old-account sign-in does not reach %s; nothing was added. Run \"gmigrate signin old\" again", *account)
+	if *only != "gmail" {
+		newCfg, err := config.OAuthConfig(config.RoleNew, c.clientFile)
+		if err != nil {
+			return err
+		}
+		hc, err := auth.Client(ctx, p, config.RoleNew, newCfg)
+		if err != nil {
+			return err
+		}
+		newDrive, err := drive.NewService(ctx, option.WithHTTPClient(hc))
+		if err != nil {
+			return err
+		}
+		if err := seedReaches(ctx, newDrive, config.RoleNew, newAcct.Email); err != nil {
+			return err
+		}
 	}
 
 	var total seed.Result
@@ -86,7 +100,7 @@ func cmdSeedTest(ctx context.Context, args []string, out io.Writer) error {
 		total.Failed += r.Failed
 	}
 	if *only != "drive" {
-		opt := auth.SignInOptions{LoginHint: oldAcct.Email, Out: out, Timeout: *timeout}
+		opt := auth.SignInOptions{LoginHint: oldAcct.Email, Out: out, Timeout: *timeout, OneRun: true}
 		if !*noBrowser {
 			opt.OpenBrowser = browser.Open
 		}
@@ -122,6 +136,18 @@ func cmdSeedTest(ctx context.Context, args []string, out io.Writer) error {
 		return errors.New("some items could not be added; run the same command again to retry them")
 	}
 	fmt.Fprintln(out, "docs/seed-data.md lists what a sync should make of these.")
+	return nil
+}
+
+// seedReaches checks that a saved sign-in reaches the account it should.
+func seedReaches(ctx context.Context, svc *drive.Service, r config.Role, email string) error {
+	about, err := svc.About.Get().Fields("user(emailAddress)").Context(ctx).Do()
+	if err != nil {
+		return fmt.Errorf("checking the %s account's sign-in: %w", r, err)
+	}
+	if about.User == nil || !strings.EqualFold(about.User.EmailAddress, email) {
+		return fmt.Errorf("the saved %s-account sign-in does not reach %s; nothing was added. Run \"gmigrate signin %s\" again", r, email, r)
+	}
 	return nil
 }
 

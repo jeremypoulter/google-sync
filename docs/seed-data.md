@@ -24,7 +24,8 @@ Add `--profile` if the test accounts are not in the default profile.
   saved sign-in too.
 - **It only touches the account you name.** `--account` must match the
   profile's old account, so a family member's account cannot be filled by
-  accident. The new account is not changed, but file D13 is shared with it.
+  accident. The new account is not changed, but file D13 is shared with it, so
+  the command first checks which account the saved new sign-in really reaches.
 - **Nothing is sent.** Emails are put straight into the mailbox, and the other
   person in them is `outsider@example.com`, an address that cannot exist.
 - **Running it again adds only what is missing.** That also covers a run that
@@ -129,8 +130,13 @@ MD5 of a downloaded attachment (`Get-FileHash -Algorithm MD5`), must match.
 
 These need another real account, a Google editor, or a permission this
 command does not ask for: G04, G12, G15, G17, G18, D03, D04, D05, D09, D10,
-D11, D15, the comments and history on D01, the chart on D02, and all of the
-Calendar, Contacts and Tasks items.
+D11 and D15, and all of the Calendar, Contacts and Tasks items.
+
+These items are seeded, but the test plan also wants something added to them:
+
+- **D01:** comments, suggestions and a longer revision history.
+- **D02:** a chart, and a formula that refers to a second sheet.
+- **D06:** an MP4 of 100 MB or more, and a ZIP.
 
 ## Changing the data
 

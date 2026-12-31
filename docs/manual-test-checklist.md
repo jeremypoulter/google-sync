@@ -13,7 +13,7 @@ with real ones.
 
 ---
 
-## Stage 0: Prepare (about 2 hours, once)
+## Stage 0: Prepare (about 1 hour, once)
 
 - [ ] Admin setup done as in [admin-setup.md](admin-setup.md): Cloud project,
       APIs enabled, consent screen External and **In production**, Desktop
@@ -23,27 +23,14 @@ with real ones.
 - [ ] Create **TEST-NEW**: a fresh personal Google account (and optionally
       **TEST-NEW-2**).
 - [ ] Pick an **OUTSIDER** account to send mail and share files from.
-- [ ] After Stage 1's sign-ins, seed TEST-OLD:
-      `gmigrate seed-test --profile test --account <TEST-OLD address>`
-      (see [seed-data.md](seed-data.md)). It ends with "0 failed".
-- [ ] Add by hand the G and D items that [seed-data.md](seed-data.md) lists
-      as still to add (put the ID in each subject or file name).
-- [ ] *(For M2)* Seed Calendar C01 to C08, Contacts P01 to P06, Tasks.
-- [ ] Note the starting counts in TEST-OLD: messages per label (Gmail web,
-      label list), files in My Drive, events, contacts. Write them in the
-      results log.
-- [ ] Note, for D01, D02, D06: the sharing list and the last-modified time in the
-      old account. Sharing must come out unchanged. Last-modified is expected to
-      move forward by a few seconds when a file is copied (the temporary share
-      does this), so note it only to confirm no *content* change.
 - [ ] Build: `.\scripts\build.ps1 -ClientFile <path>`; run
       `.\dist\gmigrate.exe version` and record it.
 
-**Gate 0:** accounts exist, seed data in place, starting counts recorded.
+**Gate 0:** accounts exist and the exe is built.
 
 ---
 
-## Stage 1: Sign-in (M0, 20 minutes)
+## Stage 1: Sign-in and seed data (M0, about 1 hour)
 
 - [ ] `gmigrate signin old --profile test --domain <domain>`; pick TEST-OLD.
   - [ ] "Google hasn't verified this app" appears; *Advanced > Go to GMigrate* works.
@@ -65,7 +52,24 @@ with real ones.
       Note what happens (does it wait forever? can Ctrl+C stop it cleanly?).
 - [ ] Delete `%LOCALAPPDATA%\GMigrate\profiles\wrong`.
 
-**Gate 1:** both sign-ins work and every wrong path gives a clear message.
+**Seed data** (needs the sign-ins above)
+
+- [ ] Seed TEST-OLD:
+      `gmigrate seed-test --profile test --account <TEST-OLD address>`
+      (see [seed-data.md](seed-data.md)). It ends with "0 failed".
+- [ ] Add by hand the G and D items that [seed-data.md](seed-data.md) lists
+      as still to add (put the ID in each subject or file name).
+- [ ] *(For M2)* Seed Calendar C01 to C08, Contacts P01 to P06, Tasks.
+- [ ] Note the starting counts in TEST-OLD: messages per label (Gmail web,
+      label list), files in My Drive, events, contacts. Write them in the
+      results log.
+- [ ] Note, for D01, D02, D06: the sharing list and the last-modified time in the
+      old account. Sharing must come out unchanged. Last-modified is expected to
+      move forward by a few seconds when a file is copied (the temporary share
+      does this), so note it only to confirm no *content* change.
+
+**Gate 1:** both sign-ins work, every wrong path gives a clear message, seed data
+is in place and starting counts are recorded.
 
 ---
 
@@ -172,7 +176,7 @@ recoverable message. Record the result in project notes.
 - [ ] Download `gmigrate.exe` from an email link or OneDrive into Downloads.
       Record every SmartScreen / Defender warning word for word.
 - [ ] Run `.\gmigrate.exe version` and `status`: no missing DLL or runtime errors.
-- [ ] Repeat Stage 1 (sign-in) and two spike copies with a new profile.
+- [ ] Repeat the Stage 1 sign-ins and two spike copies with a new profile.
       - [ ] Works with Edge as default browser.
       - [ ] Works with Chrome as default browser.
       - [ ] No Windows Firewall prompt (record it if one appears).
@@ -191,7 +195,7 @@ the documented warnings.
 
 - [ ] Full sync of TEST-OLD into a **fresh** TEST-NEW (or delete everything
       from TEST-NEW first).
-- [ ] Gmail: messages per label match the Stage 0 counts, apart from
+- [ ] Gmail: messages per label match the starting counts, apart from
       documented exclusions (drafts, chats, spam/trash if excluded).
 - [ ] Gmail: open 20 random messages in both accounts and compare.
 - [ ] Drive: file and folder counts match; folder tree (D08) matches;
@@ -206,7 +210,7 @@ the documented warnings.
 - [ ] *(M2)* D09 sharing recreated from TEST-NEW; OUTSIDER got only the
       expected notification (or none, as designed).
 - [ ] TEST-OLD unchanged: D01/D02/D06 modified times and sharing as recorded
-      in Stage 0.
+      in Stage 1.
 
 **Gate 5:** counts match, samples match, outsiders were not emailed, source unchanged.
 
@@ -237,7 +241,7 @@ the documented warnings.
 - [ ] Delete the profile's local state (SQLite file), sync: **nothing**
       copied twice (mapping rebuilt from source IDs in TEST-NEW).
 - [ ] Repeat a no-change sync a few days later: still zero copied.
-- [ ] Counts still match Stage 0 counts plus the additions.
+- [ ] Counts still match starting counts plus the additions.
 
 **Gate 6:** no duplicates anywhere after every change.
 

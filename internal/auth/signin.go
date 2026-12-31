@@ -28,6 +28,9 @@ type SignInOptions struct {
 	Out io.Writer
 	// Timeout bounds how long to wait for the person; default 10 minutes.
 	Timeout time.Duration
+	// OneRun is for a sign-in that is used once and not saved: it asks for
+	// no refresh token and does not need one.
+	OneRun bool
 }
 
 // SignIn runs the loopback flow: it listens on 127.0.0.1, opens the browser
@@ -58,8 +61,12 @@ func SignIn(ctx context.Context, cfg *oauth2.Config, opt SignInOptions) (*oauth2
 	}
 	verifier := oauth2.GenerateVerifier()
 
+	access := oauth2.AccessTypeOffline
+	if opt.OneRun {
+		access = oauth2.AccessTypeOnline
+	}
 	authOpts := []oauth2.AuthCodeOption{
-		oauth2.AccessTypeOffline,
+		access,
 		oauth2.S256ChallengeOption(verifier),
 		// consent: always return a refresh token; select_account: never
 		// silently reuse whichever account the browser is signed in to.
@@ -134,7 +141,7 @@ func SignIn(ctx context.Context, cfg *oauth2.Config, opt SignInOptions) (*oauth2
 		if err != nil {
 			return nil, fmt.Errorf("exchanging authorization code: %w", err)
 		}
-		if tok.RefreshToken == "" {
+		if tok.RefreshToken == "" && !opt.OneRun {
 			return nil, errors.New("google did not return a refresh token; remove GMigrate from the account's Third-party connections page and sign in again")
 		}
 		return tok, nil

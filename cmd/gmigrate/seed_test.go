@@ -10,6 +10,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/jeremypoulter/google-sync/internal/config"
+	"github.com/jeremypoulter/google-sync/internal/fakedrive"
 	"github.com/jeremypoulter/google-sync/internal/profile"
 	"github.com/jeremypoulter/google-sync/internal/tokenstore"
 )
@@ -53,5 +54,16 @@ func TestSeedTestRefusesTheWrongAccount(t *testing.T) {
 		if code, msg := seedTest(tc.args...); code != tc.code || !strings.Contains(msg, tc.want) {
 			t.Errorf("%v: got %d %q, want %d %q", tc.args, code, msg, tc.code, tc.want)
 		}
+	}
+}
+
+func TestSeedReachesChecksTheLiveAccount(t *testing.T) {
+	_, svc := fakedrive.New(t, "new@gmail.example", "d")
+	ctx := context.Background()
+	if err := seedReaches(ctx, svc, config.RoleNew, "New@gmail.example"); err != nil {
+		t.Error(err)
+	}
+	if err := seedReaches(ctx, svc, config.RoleNew, "earlier@gmail.example"); err == nil || !strings.Contains(err.Error(), "signin new") {
+		t.Errorf("wrong account: %v", err)
 	}
 }
