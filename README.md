@@ -52,6 +52,7 @@ gmigrate spike gmail        Copy one email
 gmigrate spike drive        Copy one Google Doc
 gmigrate token-check        Refresh both tokens; passes once they are 8+ days old
 gmigrate status             Accounts and M0 progress
+gmigrate seed-test          Fill a TEST old account with known data (docs/seed-data.md)
 ```
 
 ## Development
@@ -72,6 +73,7 @@ internal/tokenstore/ Encrypted token files (DPAPI on Windows)
 internal/profile/    Per-person profile directory and M0 check results
 internal/gmailcopy/  Copy one Gmail message with labels and de-duplication
 internal/drivecopy/  Share + copy one Drive file, with download/upload fallback
+internal/seed/       Known emails and files for the test account
 scripts/             Build scripts that embed the OAuth client
 docs/                Admin setup, M0 guide, test plan and checklist
 ```

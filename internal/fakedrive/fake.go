@@ -7,8 +7,12 @@ package fakedrive
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -371,6 +375,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		id := s.add(&File{Name: in.Name, MimeType: in.MimeType, Parents: s.resolveParents(in.Parents), AppProps: in.AppProperties})
 		writeJSON(w, s.wire(s.files[id]))
+	case r.Method == http.MethodPost && r.URL.Path == "/upload/drive/v3/files":
+		s.upload(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/about":
 		q := map[string]string{
 			"usage":             strconv.FormatInt(s.quota.Usage, 10),
@@ -412,6 +418,44 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		apiError(w, http.StatusNotFound, "no fake for "+r.Method+" "+r.URL.Path)
 	}
+}
+
+// upload handles files.create with content sent in one multipart request.
+// Asking for a Google type converts the content, as Drive does, so the file
+// then has no checksum.
+func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "badContentType")
+		return
+	}
+	mr := multipart.NewReader(r.Body, params["boundary"])
+	var in drive.File
+	var content []byte
+	meta, err := mr.NextPart()
+	if err == nil {
+		err = json.NewDecoder(meta).Decode(&in)
+	}
+	var body *multipart.Part
+	if err == nil {
+		body, err = mr.NextPart()
+	}
+	if err == nil {
+		content, err = io.ReadAll(body)
+	}
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "badUpload")
+		return
+	}
+	f := &File{Name: in.Name, MimeType: in.MimeType, Parents: s.resolveParents(in.Parents), AppProps: in.AppProperties, Content: string(content)}
+	if f.MimeType == "" {
+		f.MimeType = body.Header.Get("Content-Type")
+	}
+	if !strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
+		f.MD5 = fmt.Sprintf("%x", md5.Sum(content))
+		f.Size = int64(len(content))
+	}
+	writeJSON(w, s.wire(s.files[s.add(f)]))
 }
 
 func (s *Server) resolveParents(p []string) []string {

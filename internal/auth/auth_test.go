@@ -118,6 +118,29 @@ func TestSignInLoopback(t *testing.T) {
 	}
 }
 
+func TestSignInForOneRunNeedsNoRefreshToken(t *testing.T) {
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"access_token":"at","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer tokenSrv.Close()
+	cfg := &oauth2.Config{ClientID: "cid", Endpoint: oauth2.Endpoint{AuthURL: "https://accounts.example/auth", TokenURL: tokenSrv.URL}}
+	for _, oneRun := range []bool{true, false} {
+		var access string
+		browser := func(authURL string) error {
+			u, _ := url.Parse(authURL)
+			q := u.Query()
+			access = q.Get("access_type")
+			go http.Get(q.Get("redirect_uri") + "?state=" + url.QueryEscape(q.Get("state")) + "&code=x") //nolint:errcheck
+			return nil
+		}
+		_, err := SignIn(context.Background(), cfg, SignInOptions{OpenBrowser: browser, Timeout: 10 * time.Second, OneRun: oneRun})
+		if (err == nil) != oneRun || (access == "online") != oneRun {
+			t.Errorf("OneRun %v: access type %q, err %v", oneRun, access, err)
+		}
+	}
+}
+
 func TestSignInStateMismatch(t *testing.T) {
 	cfg := &oauth2.Config{ClientID: "cid", Endpoint: oauth2.Endpoint{AuthURL: "https://accounts.example/auth", TokenURL: "http://127.0.0.1:1/"}}
 	browser := func(authURL string) error {
